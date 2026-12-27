@@ -256,7 +256,7 @@ Then run:
 ```bash
 set -euo pipefail
 
-REPO="https://github.com/shlok2721-web/Voltless.git"
+REPO="https://github.com/Auren-Coffee/Voltless.git"
 BUILD_DIR="$(mktemp -d)"
 BIN_DIR="$HOME/.local/bin"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
