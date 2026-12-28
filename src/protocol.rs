@@ -64,6 +64,10 @@ pub struct Endpoint {
 /// instead of a real session id for them.
 pub const HANDSHAKE_SESSION: &str = "handshake";
 
+/// `session_id` both sides send on `Ping`/`Pong` (not scoped to any transfer).
+/// See the module docs on heartbeats below.
+pub const HEARTBEAT_SESSION: &str = "heartbeat";
+
 // Serde's default externally-tagged representation, e.g. `{"SendOffer": {...}}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMsg {
@@ -181,6 +185,19 @@ pub enum ControlMsg {
         ok: bool,
         message: String,
     },
+
+    /// Either side, only over Bluetooth: "are you still there?". Some combo
+    /// Wi-Fi/Bluetooth chips (notably the MediaTek MT7921) can drop the
+    /// underlying ACL link silently -- no read or write on the RFCOMM socket
+    /// fails right away, so an idle control channel can look "connected" for
+    /// a long time after it has actually died. A periodic `Ping`, answered
+    /// with `Pong`, catches that quickly instead of waiting for the next
+    /// real message (which may be minutes or hours away). `session_id` is
+    /// always [`HEARTBEAT_SESSION`].
+    Ping { session_id: String },
+
+    /// Reply to [`ControlMsg::Ping`].
+    Pong { session_id: String },
 }
 
 impl ControlMsg {
@@ -198,7 +215,9 @@ impl ControlMsg {
             | ControlMsg::ReceiveRequest { session_id, .. }
             | ControlMsg::ReceiveReady { session_id, .. }
             | ControlMsg::Cancel { session_id }
-            | ControlMsg::Done { session_id, .. } => session_id,
+            | ControlMsg::Done { session_id, .. }
+            | ControlMsg::Ping { session_id }
+            | ControlMsg::Pong { session_id } => session_id,
         }
     }
 }

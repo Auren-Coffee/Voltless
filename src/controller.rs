@@ -203,10 +203,25 @@ pub async fn run_controller(
     let mut idle_scan: Option<wifi::ScanBurst> = None;
 
     // Background reconnect: after a drop (phone asleep, Wi-Fi roamed, out of
-    // range) the link is re-established quietly, with a growing pause so an
-    // absent phone is not paged all day: 30 s, 60 s, 2 min, then every 5 min.
+    // range) the link is re-established quietly. Kept short -- a few seconds,
+    // not minutes -- because the main failure mode we're guarding against
+    // (a combo Wi-Fi/Bluetooth chip silently dropping the link) heals itself
+    // the moment we redial, and a long-running session should look "stable"
+    // even if the radio hiccups every so often: 5 s, 10 s, 20 s, then every
+    // 30 s. `with_bt_dial`'s settle time still keeps us from hammering the
+    // radio faster than that regardless.
     let mut reconnect_failures: u32 = 0;
     let mut next_reconnect: Option<std::time::Instant> = None;
+
+    // Bluetooth heartbeat: see `ControlMsg::Ping`'s docs for why this exists.
+    // Only runs while `link` is over Bluetooth -- the Wi-Fi control socket
+    // already has TCP keepalive. `next_ping` is when the next `Ping` goes
+    // out; once sent, `awaiting_pong` holds the deadline for a reply, and a
+    // miss is treated exactly like any other broken link.
+    const BT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
+    const BT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
+    let mut next_ping: Option<std::time::Instant> = None;
+    let mut awaiting_pong: Option<std::time::Instant> = None;
 
     loop {
         if link.is_some() {
@@ -214,16 +229,73 @@ pub async fn run_controller(
             next_reconnect = None;
         } else if next_reconnect.is_none() {
             let wait = match reconnect_failures {
-                0 => 30,
-                1 => 60,
-                2 => 120,
-                _ => 300,
+                0 => 5,
+                1 => 10,
+                2 => 20,
+                _ => 30,
             };
             next_reconnect = Some(std::time::Instant::now() + Duration::from_secs(wait));
         }
         let reconnect_at = if link.is_none() { next_reconnect } else { None };
 
+        let is_bt_link = matches!(
+            link.as_ref().map(|c| c.transport),
+            Some(Transport::Bluetooth)
+        );
+        if !is_bt_link {
+            next_ping = None;
+            awaiting_pong = None;
+        } else if next_ping.is_none() && awaiting_pong.is_none() {
+            next_ping = Some(std::time::Instant::now() + BT_HEARTBEAT_INTERVAL);
+        }
+        let ping_at = if is_bt_link { next_ping } else { None };
+        let pong_deadline = if is_bt_link { awaiting_pong } else { None };
+
         tokio::select! {
+            // Send the next Bluetooth heartbeat Ping.
+            _ = async {
+                match ping_at {
+                    Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                next_ping = None;
+                if let Some(ctrl) = link.as_mut() {
+                    let ping = ControlMsg::Ping {
+                        session_id: crate::protocol::HEARTBEAT_SESSION.to_string(),
+                    };
+                    if ctrl.send(&ping).await.is_ok() {
+                        awaiting_pong = Some(std::time::Instant::now());
+                    } else {
+                        link = None;
+                        awaiting_pong = None;
+                        let _ = ui_tx.send(UiEvent::DeviceStatus(
+                            "Disconnected: Bluetooth heartbeat failed (reconnecting in the background)".into(),
+                        ));
+                        reconnect_failures = 0;
+                        next_reconnect = None;
+                    }
+                }
+            }
+
+            // No Pong within the deadline: the RFCOMM link is almost
+            // certainly dead even though nothing has outright failed yet.
+            // Drop it so the fast reconnect schedule above takes over.
+            _ = async {
+                match pong_deadline {
+                    Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t + BT_HEARTBEAT_TIMEOUT)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                awaiting_pong = None;
+                link = None;
+                let _ = ui_tx.send(UiEvent::DeviceStatus(
+                    "Disconnected: Bluetooth link stopped answering (reconnecting in the background)".into(),
+                ));
+                reconnect_failures = 0;
+                next_reconnect = None;
+            }
+
             _ = async {
                 match reconnect_at {
                     Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
@@ -274,6 +346,11 @@ pub async fn run_controller(
                         // borrows an owned local instead of `link` itself,
                         // which lets us put it back (or drop it) afterwards.
                         let mut ctrl = link.take().expect("ensure_link_any just populated it");
+                        // The channel is about to carry real traffic; drop any
+                        // heartbeat we had in flight so we don't judge it by a
+                        // Pong deadline that quietly expired during the transfer.
+                        next_ping = None;
+                        awaiting_pong = None;
                         let (ctx, crx) = watch::channel(false);
                         let result = drive(
                             do_send(&mut ctrl, &path, &ui_tx, crx),
@@ -299,6 +376,8 @@ pub async fn run_controller(
                     }
                     AppCommand::Reconnect => {
                         link = None;
+                        next_ping = None;
+                        awaiting_pong = None;
                         if let Err(e) = ensure_link_any(
                             &mut bt,
                             &me,
@@ -331,6 +410,8 @@ pub async fn run_controller(
                                 let _ = keyring::save_device(&addr.to_string(), "Phone").await;
                                 device_addr = Some(addr);
                                 link = None;
+                                next_ping = None;
+                                awaiting_pong = None;
                                 let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Registered: {addr}")));
                                 if let Err(e) = ensure_link_any(
                                     &mut bt, &me, &mut device_addr, &mut device_id, &mut link, &ui_tx,
@@ -461,6 +542,9 @@ pub async fn run_controller(
                         // keep scanning if credentials are coming; the join itself scans too
                         let _keep = idle_scan.take();
                         let mut ctrl = link.take().expect("link is Some in this branch");
+                        // Same reasoning as the SendFile branch above.
+                        next_ping = None;
+                        awaiting_pong = None;
                         let (ctx, crx) = watch::channel(false);
                         let result = drive(
                             handle_receive_request(&mut ctrl, m, &ui_tx, crx),
@@ -485,6 +569,19 @@ pub async fn run_controller(
                     // finished: expected, and must not overwrite the status
                     // line the user is reading.
                     Ok(ControlMsg::Done { .. }) | Ok(ControlMsg::Cancel { .. }) => {}
+                    // The phone's own heartbeat: answer right away. Also
+                    // counts as proof the link is alive even if we have a
+                    // Ping of our own in flight.
+                    Ok(ControlMsg::Ping { session_id }) => {
+                        if let Some(ctrl) = link.as_mut() {
+                            let _ = ctrl.send(&ControlMsg::Pong { session_id }).await;
+                        }
+                        awaiting_pong = None;
+                    }
+                    // Reply to our own heartbeat Ping: the link is alive.
+                    Ok(ControlMsg::Pong { .. }) => {
+                        awaiting_pong = None;
+                    }
                     Ok(ControlMsg::HotspotStarting { .. }) => {
                         if !wifi::radio_enabled().await.unwrap_or(true) {
                             let _ = wifi::enable_radio().await;

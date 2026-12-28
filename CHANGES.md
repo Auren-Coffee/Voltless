@@ -2,6 +2,74 @@
 
 Nothing was built or compiled. Please build both projects and watch for compile errors first.
 
+## Round 4: Bluetooth link stability (MediaTek MT7921-class combo chips)
+
+**Symptom reported:** the Bluetooth control link disconnects repeatedly during
+long (6-10 h) sessions on a laptop with a MediaTek MT7921 Wi-Fi/Bluetooth
+combo chip. Throughput over that link was never the concern -- all bulk file
+data already goes over Wi-Fi (Android hotspot, Linux client); Bluetooth only
+carries the small control-channel JSON messages and the separate clipboard
+RFCOMM link. The actual problem is a well-known class of issue on combo
+chips: the BT ACL link can drop silently -- neither side's socket read or
+write fails right away, so an idle control channel can sit "connected" for a
+long time after it is actually dead, and the existing 30 s/60 s/2 min/5 min
+reconnect backoff only ever starts once something *does* fail.
+
+**Architecture decision (approved before writing any further code, per your
+request): keep Bluetooth as the low-bandwidth control/clipboard channel and
+Wi-Fi as the only data path -- do not try to move bulk data onto Bluetooth.**
+A from-scratch Bluetooth stack would not fix a chip/driver-level coexistence
+issue, and this design already gives you exactly the trade-off you asked
+for (a channel that barely needs bandwidth, so it can be made resilient
+without caring about throughput). What was missing was *fast, active*
+detection of a dead link, not a different transport.
+
+### What changed
+- **New heartbeat message**, `ControlMsg::Ping` / `Pong` (`src/protocol.rs`,
+  mirrored in `protocol/Protocol.kt` on Android). Sent only over Bluetooth
+  (the Wi-Fi control socket already has TCP keepalive from Round 2). Every
+  8 s, each side pings the other and expects a reply within 6 s; a miss is
+  treated exactly like any other broken link and the channel is dropped
+  immediately, instead of waiting for the next real message (which, on an
+  idle control channel, could be minutes or hours away).
+- **Faster reconnect:** the background reconnect backoff on Linux is now
+  5 s / 10 s / 20 s / 30 s (was 30 s / 60 s / 2 min / 5 min). The existing
+  `with_bt_dial` settle time (400 ms) and the "never dial during a transfer"
+  rule still apply, so this doesn't make the radio chattier than before --
+  it just stops waiting half a minute before the *first* retry.
+- **Linux (`src/controller.rs`):** the main loop's `tokio::select!` gained
+  two branches (send the next `Ping`, and notice a missed `Pong`) plus
+  handling for incoming `Ping`/`Pong`. Heartbeat state is reset whenever the
+  control channel is handed to an actual transfer, so a transfer that runs
+  longer than the heartbeat timeout can never be mistaken for a dead link
+  the moment it finishes.
+- **Android (`bluetooth/ControlChannel.kt`):** the heartbeat is self-contained
+  in `ControlChannel` -- it starts automatically whenever a channel's
+  transport is Bluetooth, with no changes needed anywhere else that already
+  uses `ControlChannel` (`TransferEngine`, the idle loop, etc.). Any
+  received message (not just a `Pong`) counts as proof of life.
+
+### Still to verify once you build
+- Confirm `Ping`/`Pong` round-trips cleanly through `recv_session`'s
+  session-id filtering on Linux (it should: `Ping`/`Pong` always carry
+  `HEARTBEAT_SESSION`, which no real transfer session ever matches, and
+  `recv_session`'s loop simply keeps discarding non-matching messages as it
+  already does for stray `Done`/`Cancel`).
+- Watch whether 8 s/6 s is aggressive enough to catch the actual drops you're
+  seeing without false-triggering during a brief radio hiccup. These are
+  constants (`BT_HEARTBEAT_INTERVAL`/`BT_HEARTBEAT_TIMEOUT` in controller.rs,
+  `HEARTBEAT_INTERVAL_MS`/`HEARTBEAT_TIMEOUT_MS` in ControlChannel.kt) -- loosen
+  both together (keep them equal on both sides) if real drops take longer
+  than 6 s to manifest, or tighten them if you want quicker detection and
+  your logs show it's safe to.
+- The MT7921 Linux driver has known Bluetooth/Wi-Fi coexistence bugs at the
+  firmware/kernel level that no application-level fix can fully paper over.
+  If disconnects continue even with fast detection+reconnect, it's worth
+  checking `dmesg`/`btmon` during a drop and, separately, your kernel and
+  `linux-firmware` versions -- send me those logs and we'll know whether
+  there's anything left to do in this codebase versus a driver/firmware
+  update on your system.
+
 ## Root causes found
 1. **Clipboard and file transfer dialled Bluetooth at the same time.** BlueZ and Android's stack handle one connect/SDP at a time, so overlapping dials failed or stalled. On a combo Wi-Fi/BT card a BT page also steals air time from Wi-Fi.
 2. **Phone started a hotspot just because the control link fell back to Bluetooth.** That does not mean the laptop is off your Wi-Fi, and an unneeded hotspot can knock the phone off that Wi-Fi. This is why a transfer went "Bluetooth first" and not straight over the shared Wi-Fi.
