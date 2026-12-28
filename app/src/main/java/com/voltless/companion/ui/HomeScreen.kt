@@ -204,6 +204,23 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     ) { Text("Allow background clipboard sync") }
                 }
+                val unrestricted by androidx.compose.runtime.produceState(true) {
+                    val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+                    while (true) { value = pm.isIgnoringBatteryOptimizations(ctx.packageName); delay(1500) }
+                }
+                if (!unrestricted) {
+                    OutlinedButton(
+                        onClick = {
+                            ctx.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    android.net.Uri.parse("package:${ctx.packageName}"),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    ) { Text("Keep the link alive in the background") }
+                }
                 Text(
                     if (clipPriv == ShizukuStatus.READY) {
                         "Privileged access is on, so copies made anywhere on the phone are sent right away, not just while " +

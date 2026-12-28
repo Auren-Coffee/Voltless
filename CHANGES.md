@@ -2,6 +2,27 @@
 
 Nothing was built or compiled. Please build both projects and watch for compile errors first.
 
+## Round 4: Bluetooth link stability (MediaTek MT7921-class combo chips)
+
+See the Linux `CHANGES.md` for the full writeup. Short version: all bulk
+file data already goes over Wi-Fi; Bluetooth only ever carried the control
+channel and the clipboard link. The reported repeated disconnects are the
+control link's RFCOMM socket dying silently -- a known failure mode on combo
+Wi-Fi/Bluetooth chips -- which nothing noticed until the next real message
+failed, sometimes minutes or hours later.
+
+- **New heartbeat:** `ControlMsg.Ping` / `Pong` (`protocol/Protocol.kt`),
+  `Wire.HEARTBEAT_SESSION`. Bluetooth-only (Wi-Fi doesn't need it).
+- **`bluetooth/ControlChannel.kt`** now runs its own heartbeat loop whenever
+  `remote.transport == "bluetooth"`: a `Ping` every 8 s, a 6 s wait for a
+  reply (any message counts, not just a `Pong`), and the channel closes
+  itself on a miss -- which is exactly the same "channel just died" signal
+  everything else here (`TransferEngine`, `BtManager`'s listener) already
+  reacts to, so no other file needed to change.
+- Matching constants on the Linux side are `BT_HEARTBEAT_INTERVAL` /
+  `BT_HEARTBEAT_TIMEOUT` in `controller.rs`; keep both sides equal if you
+  tune them.
+
 ## Root causes found
 1. **Clipboard and file transfer dialled Bluetooth at the same time.** BlueZ and Android's stack handle one connect/SDP at a time, so overlapping dials failed or stalled. On a combo Wi-Fi/BT card a BT page also steals air time from Wi-Fi.
 2. **Phone started a hotspot just because the control link fell back to Bluetooth.** That does not mean the laptop is off your Wi-Fi, and an unneeded hotspot can knock the phone off that Wi-Fi. This is why a transfer went "Bluetooth first" and not straight over the shared Wi-Fi.

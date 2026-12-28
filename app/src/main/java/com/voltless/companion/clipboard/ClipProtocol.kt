@@ -80,8 +80,13 @@ sealed class ClipMsg {
 
     class Ack(val id: String, val ok: Boolean, val message: String) : ClipMsg()
 
+    /** Phone -> laptop, over Bluetooth only: the secret that encrypts the Wi-Fi clipboard link. */
+    class Key(val key: ByteArray, val port: Int) : ClipMsg()
+
     fun toLine(): String {
         val (tag, body) = when (this) {
+            is Key -> "ClipKey" to JSONObject()
+                .put("key", encode(key, 0, key.size)).put("port", port)
             is Hello -> "ClipHello" to JSONObject()
                 .put("device_id", deviceId).put("name", name).put("version", version)
             is Meta -> "ClipMeta" to JSONObject()

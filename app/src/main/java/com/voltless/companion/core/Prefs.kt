@@ -83,6 +83,16 @@ class Prefs(ctx: Context) {
     val manualPass = MutableStateFlow(SecretBox.open(sp.getString("man_pass", null)))
     val history = MutableStateFlow(loadHistory())
 
+    /** Secret shared with the laptop for the Wi-Fi clipboard link, or null until one was created over Bluetooth. */
+    fun clipKey(): ByteArray? = SecretBox.open(sp.getString("clip_key", null))
+        .takeIf { it.isNotEmpty() }?.let { Base64.decode(it, Base64.NO_WRAP) }
+
+    @Synchronized
+    fun clipKeyOrCreate(): ByteArray = clipKey() ?: ByteArray(32).also {
+        java.security.SecureRandom().nextBytes(it)
+        sp.edit().putString("clip_key", SecretBox.seal(Base64.encodeToString(it, Base64.NO_WRAP))).apply()
+    }
+
     /** True if a laptop is registered over either transport. */
     fun hasPeer() = deviceAddress.value != null || peerId.value != null
 
@@ -99,7 +109,7 @@ class Prefs(ctx: Context) {
 
     fun registerDevice(address: String, name: String) {
         // Choosing a (possibly different) laptop invalidates the old laptop's persistent ID; it is relearned by handshake.
-        sp.edit().putString("dev_addr", address).putString("dev_name", name).remove("peer_id").remove("peer_ep").apply()
+        sp.edit().putString("dev_addr", address).putString("dev_name", name).remove("peer_id").remove("peer_ep").remove("clip_key").apply()
         deviceAddress.value = address; deviceName.value = name
         peerId.value = null; peerEndpoint.value = null
     }
@@ -111,7 +121,7 @@ class Prefs(ctx: Context) {
     }
 
     fun forgetDevice() {
-        sp.edit().remove("dev_addr").remove("dev_name").remove("peer_id").remove("peer_ep").apply()
+        sp.edit().remove("dev_addr").remove("dev_name").remove("peer_id").remove("peer_ep").remove("clip_key").apply()
         deviceAddress.value = null; deviceName.value = null
         peerId.value = null; peerEndpoint.value = null
     }

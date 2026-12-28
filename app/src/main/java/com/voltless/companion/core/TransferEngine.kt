@@ -82,6 +82,8 @@ private const val ACCEPT_TIMEOUT_MS = 120_000L
  * given time instead of immediately triggering a hotspot that may knock this phone off the very Wi-Fi it is on.
  */
 private const val DIRECT_WAIT_MS = 12_000L
+/** Longest a send waits to move from an open Bluetooth link to Wi-Fi. */
+private const val UPGRADE_TIMEOUT_MS = 4_000L
 private const val JOIN_WAIT_MS = 75_000L
 /** The laptop may need to join our hotspot before it can answer with `ReceiveReady`. */
 private const val READY_TIMEOUT_MS = 100_000L
@@ -142,7 +144,9 @@ class TransferEngine(
      * uses the same channel through its own session route.
      */
     suspend fun handleIncoming(chan: ControlChannel) {
-        active = chan
+        // A Bluetooth link coming up must never displace a working Wi-Fi link.
+        val onWifi = active?.let { !it.isClosed && it.remote.transport == "wifi" } == true
+        if (!onWifi || chan.remote.transport == "wifi") active = chan
         try {
             while (true) {
                 when (val msg = chan.idle.recv()) {
@@ -165,20 +169,23 @@ class TransferEngine(
      * daemon's `ensure_link_any`. Every channel returned has already passed the Hello/HelloAck handshake.
      */
     private suspend fun obtainChannel(): ControlChannel {
-        active?.let { if (!it.isClosed) return it }
+        // The phone never switches Wi-Fi on: it is the hotspot side. Wi-Fi is only tried if a LAN is already there.
+        fun hasLan() = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
+        fun usable() = active?.takeIf { !it.isClosed && (it.remote.transport == "wifi" || !hasLan()) }
+        usable()?.let { return it }
         return linkMutex.withLock {
             // Someone else may have finished opening (or the laptop dialled in) while we waited for the lock.
-            active?.let { if (!it.isClosed) return@withLock it }
-            // The phone never switches Wi-Fi on: it is the hotspot side. Wi-Fi is only tried if a LAN is already there.
-            val lan = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
-            val viaWifi = if (!lan) null else try {
-                wifi.connect()
+            usable()?.let { return@withLock it }
+            val standby = active?.takeIf { !it.isClosed } // a Bluetooth link we can fall back to at once
+            val viaWifi = if (!hasLan()) null else try {
+                if (standby == null) wifi.connect() else withTimeoutOrNull(UPGRADE_TIMEOUT_MS) { wifi.connect() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.i("Voltless", "Wi-Fi control unavailable (${e.message}); falling back to Bluetooth")
                 null
             }
+            if (viaWifi == null && standby != null && !standby.isClosed) return@withLock standby
             val ch = viaWifi ?: run {
                 if (!bt.isEnabled) Radios.ensureBluetooth(ctx)
                 bt.connectAny()

@@ -16,6 +16,9 @@ object Wire {
 
     /** `session_id` carried by Hello/HelloAck (same as `HANDSHAKE_SESSION` in protocol.rs). */
     const val HANDSHAKE_SESSION = "handshake"
+
+    /** `session_id` carried by Ping/Pong (same as `HEARTBEAT_SESSION` in protocol.rs). */
+    const val HEARTBEAT_SESSION = "heartbeat"
     const val CHUNK = 64 * 1024
     const val TAG_LEN = 16
     const val MAX_LINE = 1 shl 20
@@ -97,6 +100,17 @@ sealed class ControlMsg {
     class Cancel(override val sessionId: String) : ControlMsg()
     class Done(override val sessionId: String, val ok: Boolean, val message: String) : ControlMsg()
 
+    /**
+     * Either side, only over Bluetooth: "are you still there?". Mirrors
+     * `ControlMsg::Ping` in protocol.rs -- see that doc comment for why this
+     * exists (MT7921-class combo chips silently dropping the ACL link).
+     * [sessionId] is always [Wire.HEARTBEAT_SESSION].
+     */
+    class Ping(override val sessionId: String) : ControlMsg()
+
+    /** Reply to [Ping]. */
+    class Pong(override val sessionId: String) : ControlMsg()
+
     fun toLine(): String {
         val (tag, body) = when (this) {
             is SendOffer -> "SendOffer" to JSONObject()
@@ -128,6 +142,8 @@ sealed class ControlMsg {
             is Cancel -> "Cancel" to JSONObject().put("session_id", sessionId)
             is Done -> "Done" to JSONObject()
                 .put("session_id", sessionId).put("ok", ok).put("message", message)
+            is Ping -> "Ping" to JSONObject().put("session_id", sessionId)
+            is Pong -> "Pong" to JSONObject().put("session_id", sessionId)
         }
         return JSONObject().put(tag, body).toString()
     }
@@ -169,6 +185,8 @@ sealed class ControlMsg {
                     "ReceiveReady" -> ReceiveReady(sid, endpointOf(b.getJSONObject("endpoint")))
                     "Cancel" -> Cancel(sid)
                     "Done" -> Done(sid, b.getBoolean("ok"), b.getString("message"))
+                    "Ping" -> Ping(sid)
+                    "Pong" -> Pong(sid)
                     else -> throw ProtocolException("unknown message $tag")
                 }
             } catch (e: ProtocolException) {

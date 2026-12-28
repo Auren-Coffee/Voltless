@@ -54,7 +54,7 @@ class ControlChannel(
     private val out: OutputStream,
     @Volatile var remote: RemoteDevice,
     private val closer: () -> Unit,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
 ) : Closeable {
     companion object {
         fun forBluetooth(socket: BluetoothSocket, device: BluetoothDevice, scope: CoroutineScope) =
@@ -101,9 +101,50 @@ class ControlChannel(
         return Inbox(q, id)
     }
 
-    init { scope.launch(Dispatchers.IO) { readLoop() } }
+    init {
+        scope.launch(Dispatchers.IO) { readLoop() }
+        // Bluetooth-only: see ControlMsg.Ping's doc comment (mirrors
+        // protocol.rs) for why a plain socket read/write isn't enough to
+        // notice a dead RFCOMM link on an MT7921-class combo chip.
+        if (remote.transport == "bluetooth") scope.launch(Dispatchers.IO) { heartbeatLoop() }
+    }
+
+    /** Last time we saw proof of life: any received message (a Pong included). */
+    @Volatile private var lastActivity: Long = System.currentTimeMillis()
+
+    private suspend fun heartbeatLoop() {
+        while (!isClosed) {
+            kotlinx.coroutines.delay(HEARTBEAT_INTERVAL_MS)
+            if (isClosed) return
+            val sentAt = System.currentTimeMillis()
+            val sent = runCatching { send(ControlMsg.Ping(Wire.HEARTBEAT_SESSION)) }.isSuccess
+            if (!sent) {
+                Log.w("Voltless", "Bluetooth heartbeat: write failed, closing the dead link")
+                close()
+                return
+            }
+            kotlinx.coroutines.delay(HEARTBEAT_TIMEOUT_MS)
+            if (isClosed) return
+            if (lastActivity < sentAt) {
+                Log.w("Voltless", "Bluetooth heartbeat: no reply in time, closing the dead link")
+                close()
+                return
+            }
+        }
+    }
 
     private fun dispatch(msg: ControlMsg) {
+        lastActivity = System.currentTimeMillis()
+        when (msg) {
+            // Answer the laptop's heartbeat right away; never route it anywhere else.
+            is ControlMsg.Ping -> {
+                scope.launch(Dispatchers.IO) { runCatching { send(ControlMsg.Pong(msg.sessionId)) } }
+                return
+            }
+            // Reply to our own heartbeat Ping: lastActivity is already bumped above.
+            is ControlMsg.Pong -> return
+            else -> {}
+        }
         val q = routes[msg.sessionId]
         if (q != null) q.trySend(msg) else general.trySend(msg)
     }
@@ -151,5 +192,11 @@ class ControlChannel(
     override fun close() {
         isClosed = true
         runCatching { closer() }
+    }
+
+    private companion object {
+        /** Matches Linux's `BT_HEARTBEAT_INTERVAL` / `BT_HEARTBEAT_TIMEOUT` in controller.rs. */
+        const val HEARTBEAT_INTERVAL_MS = 8_000L
+        const val HEARTBEAT_TIMEOUT_MS = 6_000L
     }
 }

@@ -53,8 +53,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ClipStatus(val text: String, val error: Boolean)
 
 /**
- * Clipboard sync over its own Bluetooth RFCOMM service (see [ClipWire.SERVICE_UUID]); never Wi-Fi or the hotspot, and
- * independent of the file-transfer control channel. Mirrors `src/clipboard.rs` on the laptop.
+ * Clipboard sync over an encrypted Wi-Fi link ([WifiClip]) when the laptop has one open, otherwise over its own
+ * Bluetooth RFCOMM service (see [ClipWire.SERVICE_UUID]). Independent of the file-transfer control channel. Mirrors `src/clipboard.rs` on the laptop.
  *
  *  - We both LISTEN (the laptop connects to us) and DIAL (we connect to it, on demand). Several links may briefly
  *    coexist if both sides dial at once; every link is read, sends go out on the newest.
@@ -83,6 +83,8 @@ class ClipManager(
     private var serverJob: Job? = null
     @Volatile private var server: BluetoothServerSocket? = null
     private var watcherJob: Job? = null
+    private var wifiJob: Job? = null
+    @Volatile private var wifiServer: java.net.ServerSocket? = null
     @Volatile private var lastPrivTimestamp = 0L
     /** When the privileged reader last returned real clipboard data (it may be "ready" yet unable to read). */
     @Volatile private var privReadOkAt = 0L
@@ -107,17 +109,26 @@ class ClipManager(
 
     private class OutItem(val payload: ClipPayload, val toast: Boolean)
 
-    private inner class Link(val socket: BluetoothSocket, val device: BluetoothDevice) {
+    private inner class Link(
+        val input: InputStream, val output: java.io.OutputStream, private val closer: () -> Unit,
+        /** Bluetooth address; null for a Wi-Fi link. */
+        val address: String?, initialName: String,
+    ) {
+        constructor(socket: BluetoothSocket, device: BluetoothDevice) : this(
+            socket.inputStream, socket.outputStream, { socket.close() }, device.address,
+            runCatching { device.name }.getOrNull() ?: "laptop",
+        )
+        val wifi get() = address == null
         val out = Channel<OutItem>(Channel.UNLIMITED)
         val ready = CompletableDeferred<Unit>()
         @Volatile var authorized = false
         @Volatile var closed = false
         @Volatile var unsent: OutItem? = null
-        @Volatile var name: String = runCatching { device.name }.getOrNull() ?: "laptop"
+        @Volatile var name: String = initialName
 
         fun close() {
             closed = true
-            runCatching { socket.close() }
+            runCatching { closer() }
             out.close()
         }
     }
@@ -169,7 +180,47 @@ class ClipManager(
         }
     }
 
+    /** Accepts the laptop's encrypted Wi-Fi clipboard link. Independent of Bluetooth being on or permitted. */
+    fun startWifiListening() {
+        startBackgroundWatch()
+        if (wifiJob?.isActive == true) return
+        wifiJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                try {
+                    java.net.ServerSocket().use { ss ->
+                        ss.reuseAddress = true
+                        ss.bind(java.net.InetSocketAddress(WifiClip.PORT))
+                        wifiServer = ss
+                        while (isActive) {
+                            val sock = ss.accept()
+                            launch { serveWifi(sock) }
+                        }
+                    }
+                } catch (e: IOException) {
+                    Log.w(TAG, "Wi-Fi clipboard listener: ${e.message}")
+                }
+                if (isActive) delay(2000)
+            }
+        }
+    }
+
+    private suspend fun serveWifi(sock: java.net.Socket) {
+        try {
+            val key = prefs.clipKey() ?: return
+            val streams = WifiClip.accept(sock, key)
+            val link = Link(streams.input, streams.output, { sock.close() }, null, prefs.deviceName.value ?: "laptop")
+            sock.soTimeout = WifiClip.SILENCE_TIMEOUT_MS
+            runLink(link)
+        } catch (e: IOException) {
+            Log.w(TAG, "Wi-Fi clipboard link failed: ${e.message}")
+        } finally {
+            runCatching { sock.close() }
+        }
+    }
+
     fun stopListening() {
+        wifiJob?.cancel(); wifiJob = null
+        runCatching { wifiServer?.close() }
         serverJob?.cancel(); serverJob = null
         runCatching { server?.close() }
         links.forEach { it.close() }
@@ -399,7 +450,11 @@ class ClipManager(
         }
     }
 
-    private fun liveLink(): Link? = links.lastOrNull { it.authorized && !it.closed }
+    /** Wi-Fi whenever it is up; Bluetooth only as the stand-by. */
+    private fun liveLink(): Link? {
+        val live = links.filter { it.authorized && !it.closed }
+        return live.lastOrNull { it.wifi } ?: live.lastOrNull()
+    }
 
     /**
      * Opens a fresh RFCOMM link to the registered laptop (only when none is registered: each plausible paired one) and
@@ -466,7 +521,7 @@ class ClipManager(
         links.add(link)
         try {
             coroutineScope {
-                val output = link.socket.outputStream
+                val output = link.output
                 val writeLock = Any()
                 val write: (ClipMsg) -> Unit = { msg ->
                     val bytes = (msg.toLine() + "\n").toByteArray(Charsets.UTF_8)
@@ -496,7 +551,7 @@ class ClipManager(
                     }
                 }
                 try {
-                    readLoop(link, link.socket.inputStream, write, acks)
+                    readLoop(link, link.input, write, acks)
                 } finally {
                     watchdog.cancel()
                     link.close()
@@ -605,10 +660,11 @@ class ClipManager(
     ): Incoming? = when (msg) {
         is ClipMsg.Hello -> {
             if (!link.authorized) {
-                val okAddr = prefs.deviceAddress.value?.equals(link.device.address, ignoreCase = true) == true
+                // A Wi-Fi link has already proven the laptop by decrypting with the pairing secret.
+                val okAddr = link.wifi || prefs.deviceAddress.value?.equals(link.address, ignoreCase = true) == true
                 val okId = prefs.peerId.value?.equals(msg.deviceId, ignoreCase = true) == true
                 if (!okAddr && !okId) {
-                    Log.w(TAG, "rejected clipboard link: ${link.device.address} / ${msg.deviceId} is not the registered laptop")
+                    Log.w(TAG, "rejected clipboard link: ${link.address} / ${msg.deviceId} is not the registered laptop")
                     setStatus("Clipboard: ignored a connection from a laptop that is not the registered one.", true)
                     throw IOException("rejected a clipboard connection from an unregistered device")
                 }
@@ -620,6 +676,8 @@ class ClipManager(
                 }
                 link.authorized = true
                 link.ready.complete(Unit)
+                // Laptops that understand Wi-Fi clipboard say version 2; older ones never see this message.
+                if (!link.wifi && msg.version >= 2) write(ClipMsg.Key(prefs.clipKeyOrCreate(), WifiClip.PORT))
                 linkedTo.value = link.name
                 // The laptop dialled us while a clip was waiting: send it now.
                 if (pendingOut != null) scope.launch(Dispatchers.IO) { flushPending(manual = true) }
@@ -628,6 +686,7 @@ class ClipManager(
         }
         is ClipMsg.Meta -> if (link.authorized) startIncoming(msg, write) else incoming
         is ClipMsg.Chunk -> if (link.authorized) addChunk(link, incoming, msg, write) else incoming
+        is ClipMsg.Key -> incoming // only ever sent by the phone
         is ClipMsg.Ack -> { if (link.authorized) acks.trySend(msg); incoming }
     }
 

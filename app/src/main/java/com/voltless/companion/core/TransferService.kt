@@ -36,7 +36,7 @@ class TransferService : Service() {
             Core.clip.startListening() // clipboard sync: its own RFCOMM service, Bluetooth only
         }
         // Wi-Fi control listener + NSD advertisement: needs no registration, so a laptop can find us for first-time pairing.
-        if (Core.prefs.listening.value) Core.wifi.startListening()
+        if (Core.prefs.listening.value) { Core.wifi.startListening(); Core.clip.startWifiListening() }
         watcher = Core.scope.launch {
             combine(
                 Core.engine.ui, Core.prefs.listening, Core.bt.listening, Core.prefs.deviceAddress, Core.engine.busy,
@@ -47,7 +47,7 @@ class TransferService : Service() {
                         Core.bt.startListening()
                         Core.clip.startListening()
                     }
-                    if (v.wantListen) Core.wifi.startListening()
+                    if (v.wantListen) { Core.wifi.startListening(); Core.clip.startWifiListening() }
                     val text = when {
                         v.ui.active -> "${if (v.ui.sending) "Sending" else "Receiving"} ${v.ui.name}: ${v.ui.detail}"
                         v.wantListen && v.listening -> "Ready to receive from your laptop"
