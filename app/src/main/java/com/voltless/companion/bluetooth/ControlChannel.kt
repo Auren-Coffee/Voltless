@@ -57,6 +57,9 @@ class ControlChannel(
     private val scope: CoroutineScope,
 ) : Closeable {
     companion object {
+        private const val HEARTBEAT_INTERVAL_MS = 8_000L
+        private const val HEARTBEAT_TIMEOUT_MS = 6_000L
+
         fun forBluetooth(socket: BluetoothSocket, device: BluetoothDevice, scope: CoroutineScope) =
             ControlChannel(socket.inputStream, socket.outputStream, BluetoothRemote(device), { socket.close() }, scope)
 
@@ -194,9 +197,4 @@ class ControlChannel(
         runCatching { closer() }
     }
 
-    private companion object {
-        /** Matches Linux's `BT_HEARTBEAT_INTERVAL` / `BT_HEARTBEAT_TIMEOUT` in controller.rs. */
-        const val HEARTBEAT_INTERVAL_MS = 8_000L
-        const val HEARTBEAT_TIMEOUT_MS = 6_000L
-    }
 }
