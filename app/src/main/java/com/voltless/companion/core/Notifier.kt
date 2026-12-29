@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.voltless.companion.MainActivity
 import com.voltless.companion.R
+import com.voltless.companion.OfferActivity
 import com.voltless.companion.clipboard.ClipboardSendActivity
 
 class Notifier(private val ctx: Context) {
@@ -67,21 +68,37 @@ class Notifier(private val ctx: Context) {
         android.os.Build.VERSION.SDK_INT < 33 ||
             ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    /**
+     * Asks Accept or Decline and keeps asking: the notification is ongoing, returns if swiped away, and a small
+     * window with both buttons is opened (over other apps when "Display over other apps" is allowed, and over the
+     * lock screen through the full-screen intent).
+     */
     @android.annotation.SuppressLint("MissingPermission")
     fun showOffer(o: IncomingOffer) {
-        if (!canNotify()) return
-        val n = NotificationCompat.Builder(ctx, CH_OFFER)
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("${o.from} wants to send a file")
-            .setContentText("${o.name} · ${humanSize(o.size)}")
-            .setContentIntent(openApp())
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setTimeoutAfter(60_000)
-            .addAction(0, "Accept", serviceAction(TransferService.ACTION_ACCEPT, 1))
-            .addAction(0, "Decline", serviceAction(TransferService.ACTION_DECLINE, 2))
-            .build()
-        NotificationManagerCompat.from(ctx).notify(ID_OFFER, n)
+        val prompt = Intent(ctx, OfferActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (canNotify()) {
+            val open = PendingIntent.getActivity(ctx, 5, prompt, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val text = "${o.name} · ${humanSize(o.size)}"
+            val n = NotificationCompat.Builder(ctx, CH_OFFER)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("Accept file from ${o.from}?")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText("${o.name}\n${humanSize(o.size)}"))
+                .setContentIntent(open)
+                .setFullScreenIntent(open, true)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setDeleteIntent(serviceAction(TransferService.ACTION_REPOST_OFFER, 6))
+                .addAction(0, "✓ Accept", serviceAction(TransferService.ACTION_ACCEPT, 1))
+                .addAction(0, "✕ Decline", serviceAction(TransferService.ACTION_DECLINE, 2))
+                .build()
+            NotificationManagerCompat.from(ctx).notify(ID_OFFER, n)
+        }
+        runCatching { ctx.startActivity(prompt) }
     }
 
     fun clearOffer() = NotificationManagerCompat.from(ctx).cancel(ID_OFFER)

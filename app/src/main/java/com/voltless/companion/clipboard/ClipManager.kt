@@ -6,9 +6,11 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +18,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.voltless.companion.bluetooth.BtManager
 import com.voltless.companion.core.HistoryItem
 import com.voltless.companion.core.Prefs
@@ -29,6 +32,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -110,6 +114,14 @@ class ClipManager(
     @Volatile var appFocused = false
     private var changeListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private val launchReader = Runnable { launchFocusedReader() }
+    private val screenOn = MutableStateFlow(ctx.getSystemService(PowerManager::class.java)?.isInteractive != false)
+
+    init {
+        val filter = IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) }
+        ContextCompat.registerReceiver(ctx, object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { screenOn.value = i.action == Intent.ACTION_SCREEN_ON }
+        }, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
 
     private class OutItem(val payload: ClipPayload, val toast: Boolean)
 
@@ -246,10 +258,16 @@ class ClipManager(
         registerChangeListener()
         if (watcherJob?.isActive == true) return
         watcherJob = scope.launch(Dispatchers.Default) {
+            // Sleeps with no timer at all until polling can do something: screen on, sync on, laptop known, access ready.
+            val canPoll = combine(
+                screenOn, prefs.clipSync, prefs.deviceAddress, prefs.peerId, ShizukuBridge.status,
+            ) { screen, sync, address, id, access ->
+                screen && sync && (address != null || id != null) && access == ShizukuStatus.READY
+            }
             while (isActive) {
-                val polling = prefs.clipSync.value && prefs.hasPeer() && ShizukuBridge.status.value == ShizukuStatus.READY
-                if (polling) pollPrivilegedClipboard()
-                delay(if (polling) PRIV_POLL_MS else PRIV_IDLE_POLL_MS)
+                canPoll.first { it }
+                pollPrivilegedClipboard()
+                delay(PRIV_POLL_MS)
             }
         }
     }
@@ -811,7 +829,5 @@ class ClipManager(
         /** How often to poll the privileged clipboard reader while sync is on and it's ready. Cheap: a single short
          * binder call returning at most a small JSON string, so sub-second polling is fine. */
         const val PRIV_POLL_MS = 1_200L
-        /** Slower idle poll so re-checking "is privileged access ready yet" doesn't spin needlessly. */
-        const val PRIV_IDLE_POLL_MS = 3_000L
     }
 }

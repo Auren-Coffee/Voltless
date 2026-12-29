@@ -6,6 +6,8 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -31,8 +33,26 @@ import com.voltless.companion.ui.SettingsScreen
 import com.voltless.companion.ui.VoltlessTheme
 
 class MainActivity : ComponentActivity() {
+    private companion object {
+        /** How long the UI stays loaded after you leave it, so a quick switch back is instant. */
+        const val RELEASE_UI_MS = 60_000L
+    }
+
     private var showSettings by mutableStateOf(false)
     private var pending: (() -> Unit)? = null
+
+    /** Set while we are stopped only because we opened a picker, a settings page or another screen of our own. */
+    private var openedChild = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val releaseUi = object : Runnable {
+        override fun run() {
+            if (pending != null || isFinishing || isDestroyed) return
+            // A share grant lasts only as long as this activity, and queued files still need it.
+            if (Core.engine.busy.value) handler.postDelayed(this, RELEASE_UI_MS)
+            // Also leaves Recents, so an old Share intent can never be replayed from there.
+            else finishAndRemoveTask()
+        }
+    }
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { afterPermissions() }
     private val btEnableLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -82,8 +102,28 @@ class MainActivity : ComponentActivity() {
         handleShare(intent)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        openedChild = true
+        @Suppress("DEPRECATION")
+        super.startActivityForResult(intent, requestCode, options)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Left in the background: drop the whole UI after a while. Listening lives in TransferService, not here.
+        if (!openedChild && !isChangingConfigurations) handler.postDelayed(releaseUi, RELEASE_UI_MS)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(releaseUi)
+        super.onDestroy()
+    }
+
     override fun onStart() {
         super.onStart()
+        handler.removeCallbacks(releaseUi)
+        openedChild = false
         if (Core.prefs.listening.value) Core.startService(this)
     }
 

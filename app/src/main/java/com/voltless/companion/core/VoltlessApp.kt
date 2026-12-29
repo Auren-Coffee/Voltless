@@ -38,11 +38,12 @@ object Core {
         engine = TransferEngine(app, prefs, bt, wifi, hotspot, notifier, scope)
         clip = ClipManager(app, prefs, bt, scope)
         // Clipboard syncs wait while a file transfer owns the radios, so the two never compete for Bluetooth/Wi-Fi.
-        clip.transferBusy = { engine.busy.value }
-        com.voltless.companion.bluetooth.ControlChannel.transferActive = { engine.busy.value }
+        clip.transferBusy = { engine.busy.value && !engine.awaitingDecision }
+        com.voltless.companion.bluetooth.ControlChannel.transferActive = { engine.busy.value && !engine.awaitingDecision }
         bt.onIncoming = { engine.handleIncoming(it) }
         wifi.onIncoming = { engine.handleIncoming(it) }
         ShizukuBridge.init(app)
+        notifier.clearOffer() // a prompt left over from a process that was killed can no longer be answered
     }
 
     fun startService(ctx: Context) {

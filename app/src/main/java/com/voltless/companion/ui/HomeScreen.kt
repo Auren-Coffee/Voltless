@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -35,7 +34,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.voltless.companion.R
 import com.voltless.companion.core.Core
 import com.voltless.companion.core.Perms
@@ -56,7 +57,6 @@ fun HomeScreen(
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val ui by Core.engine.ui.collectAsStateWithLifecycle()
-    val offer by Core.engine.pendingOffer.collectAsStateWithLifecycle()
     val devName by Core.prefs.deviceName.collectAsStateWithLifecycle()
     val devAddr by Core.prefs.deviceAddress.collectAsStateWithLifecycle()
     val peerId by Core.prefs.peerId.collectAsStateWithLifecycle()
@@ -68,18 +68,12 @@ fun HomeScreen(
     val wantListen by Core.prefs.listening.collectAsStateWithLifecycle()
 
     var missing by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(Perms.missing(ctx)) }
-    LaunchedEffect(Unit) {
-        while (true) { Core.hotspot.refresh(); Core.bt.refresh(); missing = Perms.missing(ctx); delay(3000) }
-    }
-
-    offer?.let { o ->
-        AlertDialog(
-            onDismissRequest = { Core.engine.respondToOffer(false) },
-            title = { Text("Incoming file") },
-            text = { Text("${o.from} wants to send\n${o.name} (${humanSize(o.size)})") },
-            confirmButton = { Button(onClick = { Core.engine.respondToOffer(true) }) { Text("Accept") } },
-            dismissButton = { TextButton(onClick = { Core.engine.respondToOffer(false) }) { Text("Decline") } },
-        )
+    // The polling below runs only while the screen is visible: a stopped activity keeps its composition alive.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) { Core.hotspot.refresh(); Core.bt.refresh(); missing = Perms.missing(ctx); delay(3000) }
+        }
     }
 
     LazyColumn(
@@ -189,7 +183,9 @@ fun HomeScreen(
                     Text("Send clipboard now")
                 }
                 val overlayOk by androidx.compose.runtime.produceState(android.provider.Settings.canDrawOverlays(ctx)) {
-                    while (true) { value = android.provider.Settings.canDrawOverlays(ctx); delay(1500) }
+                    lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        while (true) { value = android.provider.Settings.canDrawOverlays(ctx); delay(1500) }
+                    }
                 }
                 if (clipPriv != ShizukuStatus.READY && !overlayOk) {
                     OutlinedButton(
@@ -206,7 +202,9 @@ fun HomeScreen(
                 }
                 val unrestricted by androidx.compose.runtime.produceState(true) {
                     val pm = ctx.getSystemService(android.os.PowerManager::class.java)
-                    while (true) { value = pm.isIgnoringBatteryOptimizations(ctx.packageName); delay(1500) }
+                    lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        while (true) { value = pm.isIgnoringBatteryOptimizations(ctx.packageName); delay(1500) }
+                    }
                 }
                 if (!unrestricted) {
                     OutlinedButton(

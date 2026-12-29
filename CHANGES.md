@@ -1,5 +1,13 @@
 # Voltless connection / clipboard fixes
 
+## Lower background use, persistent Accept / Decline
+
+- The UI is closed 60 s after you leave the app (not while a transfer is running); listening is unaffected.
+- Home screen polling stops when the screen is not visible; the clipboard poller has no timer while it cannot run.
+- Status notification redraws at most twice a second during transfers; the clipboard reader window is software-rendered.
+- Incoming files: ongoing notification plus an Accept / Decline window (`OfferActivity`), waiting up to 30 minutes.
+- Update the laptop and the phone together.
+
 Nothing was built or compiled. Please build both projects and watch for compile errors first.
 
 ## Round 4: Bluetooth link stability (MediaTek MT7921-class combo chips)

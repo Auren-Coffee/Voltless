@@ -18,9 +18,15 @@ class TransferService : Service() {
         const val ACTION_CANCEL = "com.voltless.companion.CANCEL"
         const val ACTION_ACCEPT = "com.voltless.companion.ACCEPT"
         const val ACTION_DECLINE = "com.voltless.companion.DECLINE"
+        const val ACTION_REPOST_OFFER = "com.voltless.companion.REPOST_OFFER"
+        /** Fastest the status notification is refreshed while bytes are moving. */
+        private const val PROGRESS_UPDATE_MS = 500L
     }
 
     private var watcher: Job? = null
+    private var lastPhase: Phase? = null
+    private var lastProgressAt = 0L
+    private var lastShown: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -43,6 +49,13 @@ class TransferService : Service() {
                 Core.wifi.listening,
             ) { a -> Snapshot(a[0] as TransferUi, a[1] as Boolean, (a[2] as Boolean) || (a[5] as Boolean), a[3] as String?, a[4] as Boolean) }
                 .collect { v ->
+                    // Progress arrives ~7 times a second; redrawing the notification that often only costs battery.
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (v.ui.phase == Phase.TRANSFERRING && lastPhase == Phase.TRANSFERRING &&
+                        now - lastProgressAt < PROGRESS_UPDATE_MS
+                    ) return@collect
+                    lastPhase = v.ui.phase
+                    lastProgressAt = now
                     if (v.wantListen && Core.bt.hasPermission()) {
                         Core.bt.startListening()
                         Core.clip.startListening()
@@ -54,7 +67,8 @@ class TransferService : Service() {
                         v.wantListen -> "Waiting for Wi-Fi or Bluetooth…"
                         else -> "Idle"
                     }
-                    runCatching { notifyForeground(text, v.ui) }
+                    val shown = "${v.ui.phase}|${(v.ui.fraction * 100).toInt()}|$text"
+                    if (shown != lastShown && runCatching { notifyForeground(text, v.ui) }.isSuccess) lastShown = shown
                     if (!v.busy && !v.ui.active && !v.wantListen) {
                         Core.bt.stopListening()
                         Core.clip.stopListening()
@@ -77,6 +91,8 @@ class TransferService : Service() {
             ACTION_CANCEL -> Core.engine.cancel()
             ACTION_ACCEPT -> Core.engine.respondToOffer(true)
             ACTION_DECLINE -> Core.engine.respondToOffer(false)
+            // The offer notification was swiped away without an answer: put it back.
+            ACTION_REPOST_OFFER -> Core.engine.pendingOffer.value?.let { Core.notifier.showOffer(it) }
         }
         return START_STICKY
     }

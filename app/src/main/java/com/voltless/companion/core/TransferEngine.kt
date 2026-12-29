@@ -21,6 +21,7 @@ import com.voltless.companion.transfer.SecureConn
 import com.voltless.companion.transfer.Streaming
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +80,10 @@ private class Session(val id: String) {
     }
 }
 
-private const val ACCEPT_TIMEOUT_MS = 120_000L
+/** How long a file waits for the person on the other device to choose Accept or Decline before it is given up. */
+private const val DECISION_TIMEOUT_MS = 30 * 60_000L
+/** Our wait for the laptop's answer: a little longer than its own prompt, so its reply always arrives first. */
+private const val ACCEPT_TIMEOUT_MS = DECISION_TIMEOUT_MS + 60_000L
 /**
  * How long we wait for the laptop to reach us over a shared network before falling back to the hotspot. Must exceed
  * the laptop's shared-network retry window (7 s in controller.rs), so a slow first packet (Wi-Fi power save, ARP) is
@@ -92,7 +96,6 @@ private const val JOIN_WAIT_MS = 75_000L
 /** The laptop may need to join our hotspot before it can answer with `ReceiveReady`. */
 private const val READY_TIMEOUT_MS = 100_000L
 private const val CONNECT_RETRY_MS = 20_000L
-private const val OFFER_DECISION_MS = 60_000L
 /** After the final ack, how long we give the laptop's own `Done` to arrive (it can still report a late failure). */
 private const val FINAL_DONE_MS = 2_000L
 private const val SEND_ATTEMPTS = 3
@@ -110,6 +113,13 @@ class TransferEngine(
     val pendingOffer = MutableStateFlow<IncomingOffer?>(null)
     /** True while a transfer (either direction) owns the engine. */
     val busy = MutableStateFlow(false)
+
+    /**
+     * True while we only wait for a person to decide. Nothing is moving then, so the link heartbeat and clipboard
+     * sync keep running (they pause for real transfers).
+     */
+    @Volatile var awaitingDecision = false
+        private set
 
     private val busyFlag = AtomicBoolean(false)
     private val sendQueue = ArrayDeque<Uri>()
@@ -372,6 +382,13 @@ class TransferEngine(
                 sendReliably(req)
                 reply = awaitReply(inb, ACCEPT_TIMEOUT_MS)
             }
+            // Android switches an idle hotspot off after a while; bring ours back if the answer took that long.
+            if (reply is ControlMsg.Accept && lease?.startedByUs == true && lease?.used == HotspotManager.Used.SHIZUKU &&
+                Net.hotspotAddress(ctx) == null
+            ) {
+                set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
+                lease = hotspot.ensureActive()
+            }
             when (val r = reply) {
                 is ControlMsg.Accept -> {}
                 is ControlMsg.Reject -> throw UserError("The laptop declined: ${r.reason}")
@@ -446,8 +463,9 @@ class TransferEngine(
         var lease: HotspotManager.Lease? = null
         var target: IncomingFile? = null
         var preHotspot: kotlinx.coroutines.Deferred<HotspotManager.Lease>? = null
-        val wake = acquireWake()
-        val wifiLock = acquireWifiLock()
+        // Taken only once the file is accepted: waiting for a tap must not keep the CPU or Wi-Fi awake.
+        var wake: PowerManager.WakeLock? = null
+        var wifiLock: WifiManager.WifiLock? = null
         val speed = Speed()
         try {
             val safe = sanitizeFileName(offer.filename)
@@ -466,20 +484,15 @@ class TransferEngine(
             val isBtInline = offer.btInline && offer.size <= Wire.BT_DIRECT_MAX_BYTES
             // Auto-accepting with no shared network and NOT inline Bluetooth: start hotspot in parallel.
             if (prefs.autoAccept.value && !sharedOk && !isBtInline) preHotspot = scope.async { hotspot.ensureActive() }
-            val accepted = if (prefs.autoAccept.value) true else {
-                val d = CompletableDeferred<Boolean>()
-                decision = d
-                val incoming = IncomingOffer(offer.sessionId, safe, offer.size, from)
-                pendingOffer.value = incoming
-                notifier.showOffer(incoming)
-                try { withTimeoutOrNull(OFFER_DECISION_MS) { d.await() } ?: false }
-                finally { decision = null; pendingOffer.value = null; notifier.clearOffer() }
-            }
+            val accepted = prefs.autoAccept.value || askUser(IncomingOffer(offer.sessionId, safe, offer.size, from), inbox, s)
+            s.check() // withdrawn by the laptop, or cancelled here, while the prompt was up
             if (!accepted) {
                 chan.send(ControlMsg.Reject(offer.sessionId, "Declined on the phone"))
                 set(Phase.CANCELLED, false, safe, offer.size, "Declined")
                 return
             }
+            wake = acquireWake()
+            wifiLock = acquireWifiLock()
             chan.send(ControlMsg.Accept(offer.sessionId))
             if (isBtInline) {
                 target = withContext(Dispatchers.IO) { Storage.create(ctx, prefs.saveTree.value, safe) }
@@ -579,11 +592,51 @@ class TransferEngine(
     /** Waits for Accept / Reject / Cancel on this session's inbox. */
     private suspend fun awaitReply(inbox: ControlChannel.Inbox, timeoutMs: Long): ControlMsg {
         val end = System.currentTimeMillis() + timeoutMs
-        while (true) {
-            val left = end - System.currentTimeMillis()
-            if (left <= 0) throw UserError("The laptop did not answer in time.")
-            val m = inbox.recv(left)
-            if (m is ControlMsg.Accept || m is ControlMsg.Reject || m is ControlMsg.Cancel) return m
+        awaitingDecision = true
+        try {
+            while (true) {
+                val left = end - System.currentTimeMillis()
+                if (left <= 0) throw UserError("The laptop did not answer in time.")
+                val m = inbox.recv(left)
+                if (m is ControlMsg.Accept || m is ControlMsg.Reject || m is ControlMsg.Cancel) return m
+            }
+        } finally {
+            awaitingDecision = false
+        }
+    }
+
+    /**
+     * Shows the offer until the user taps Accept or Decline. The prompt is also taken down if the laptop withdraws
+     * the file or the link drops, so it never asks about something that can no longer arrive.
+     */
+    private suspend fun askUser(offer: IncomingOffer, inbox: ControlChannel.Inbox, s: Session): Boolean {
+        val d = CompletableDeferred<Boolean>()
+        decision = d
+        awaitingDecision = true
+        pendingOffer.value = offer
+        notifier.showOffer(offer)
+        val watcher = scope.launch {
+            try {
+                while (true) {
+                    val m = inbox.recv()
+                    if (m is ControlMsg.Cancel) s.remoteFailure = "the transfer was cancelled"
+                    else if (m is ControlMsg.Done && !m.ok) s.remoteFailure = m.message
+                    else continue
+                    break
+                }
+            } catch (_: IOException) {
+                s.remoteFailure = "the connection was lost"
+            }
+            d.complete(false)
+        }
+        return try {
+            withTimeoutOrNull(DECISION_TIMEOUT_MS) { d.await() } ?: false
+        } finally {
+            withContext(NonCancellable) { watcher.cancelAndJoin() }
+            decision = null
+            awaitingDecision = false
+            pendingOffer.value = null
+            notifier.clearOffer()
         }
     }
 
