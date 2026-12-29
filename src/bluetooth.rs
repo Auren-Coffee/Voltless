@@ -22,6 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use bluer::rfcomm::{Profile, ProfileHandle, Stream as RfcommStream};
 use bluer::{Adapter, Address, Device, Session};
 use futures::StreamExt;
+use rand::Rng;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
@@ -37,7 +38,7 @@ use uuid::Uuid;
 static BT_DIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Quiet time kept after each dial before the next one may start.
-const BT_SETTLE: Duration = Duration::from_millis(400);
+const BT_SETTLE: Duration = Duration::from_millis(600);
 
 /// Runs `fut` while holding the global Bluetooth dial lock, then keeps the lock
 /// for [`BT_SETTLE`]. Never call this from inside another `with_bt_dial` (the
@@ -234,17 +235,84 @@ pub async fn ensure_adapter_powered(adapter: &Adapter) -> Result<()> {
     ))
 }
 
+/// True for an error that very likely means "some other connect() to this
+/// same Bluetooth device is already in flight right now" rather than "the
+/// phone itself is unreachable". In practice this is almost always the
+/// system's own Bluetooth audio stack (A2DP/HFP -- e.g. using the laptop as
+/// the phone's audio output) renegotiating the ACL link at the exact moment
+/// we tried to dial; our own `with_bt_dial` lock only serializes Voltless's
+/// *own* connects against each other and can't see that. It covers both the
+/// raw socket errno (`EALREADY`, Linux errno 114, surfaced directly by
+/// `l2cap`/`rfcomm` socket connects -- this is the "os error 114" you'll see
+/// in logs) and bluetoothd's own wording for the same condition over D-Bus
+/// (surfaced by `connect_profile`). It clears on its own within a second or
+/// two, so it's worth a couple of quick retries before treating it as a real
+/// failure.
+fn is_transient_connect_race(e: &anyhow::Error) -> bool {
+    if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+        // EBUSY (16) and EALREADY (114): another connect is using the link.
+        if matches!(io_err.raw_os_error(), Some(16) | Some(114)) {
+            return true;
+        }
+    }
+    let msg = e.to_string().to_lowercase();
+    msg.contains("already in progress")
+        || msg.contains("inprogress")
+        || msg.contains("br-connection-busy")
+        || msg.contains("resource busy")
+}
+
+/// Adds up to +/-25% random jitter to `base`. Used anywhere we retry or
+/// re-poll after a collision with some other process's own Bluetooth
+/// activity (typically the system's audio stack): if that other process
+/// also runs on a roughly periodic cycle, a fixed delay can keep landing in
+/// the same bad window on every attempt, while a jittered one tends to walk
+/// out of it within a try or two.
+pub fn jittered(base: Duration) -> Duration {
+    let base_ms = base.as_millis().max(1) as i64;
+    let spread = base_ms / 4; // 25%
+    let offset = rand::thread_rng().gen_range(-spread..=spread);
+    Duration::from_millis((base_ms + offset).max(1) as u64)
+}
+
+/// Runs `attempt` up to 3 times, retrying only on
+/// [`is_transient_connect_race`] with a short growing, jittered pause
+/// between tries. Any other error, or a third failure, is returned
+/// immediately.
+pub async fn retry_transient_race<T, F, Fut>(mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut last: Option<anyhow::Error> = None;
+    for try_no in 0..3u32 {
+        match attempt().await {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient_connect_race(&e) && try_no < 2 => {
+                last = Some(e);
+                let base = Duration::from_millis(350 * (try_no as u64 + 1));
+                tokio::time::sleep(jittered(base)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("loop only exits via return or after recording an error"))
+}
+
 /// Asks the phone's SDP server (L2CAP PSM 1) which RFCOMM channel(s) the
 /// service `uuid` lives on -- the same lookup `sdptool search` does, but
 /// without relying on BlueZ's cache. An empty list means the phone is
 /// reachable but is NOT advertising that service.
 pub async fn find_rfcomm_channels_for(addr: Address, uuid: Uuid) -> Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let sa = bluer::l2cap::SocketAddr::new(addr, bluer::AddressType::BrEdr, 1);
-    let mut s = tokio::time::timeout(Duration::from_secs(8), bluer::l2cap::Stream::connect(sa))
-        .await
-        .map_err(|_| anyhow!("SDP connect timed out"))?
-        .context("SDP connect failed")?;
+    let mut s = retry_transient_race(|| async {
+        let sa = bluer::l2cap::SocketAddr::new(addr, bluer::AddressType::BrEdr, 1);
+        tokio::time::timeout(Duration::from_secs(8), bluer::l2cap::Stream::connect(sa))
+            .await
+            .map_err(|_| anyhow!("SDP connect timed out"))?
+            .context("SDP connect failed")
+    })
+    .await?;
 
     let mut data: Vec<u8> = Vec::new();
     let mut cont: Vec<u8> = Vec::new();
@@ -465,13 +533,16 @@ impl BtControl {
             // failure here must not abort the attempt.
             let _ = tokio::time::timeout(Duration::from_secs(8), device.connect()).await;
         }
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            device.connect_profile(&CONTROL_UUID),
-        )
-        .await
-        .map_err(|_| anyhow!("failed to connect control profile (timed out)"))?
-        .context("failed to connect control profile")?;
+        retry_transient_race(|| async {
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                device.connect_profile(&CONTROL_UUID),
+            )
+            .await
+            .map_err(|_| anyhow!("failed to connect control profile (timed out)"))?
+            .context("failed to connect control profile")
+        })
+        .await?;
 
         // `connect_profile` returning does not guarantee BlueZ hands us the
         // socket; never wait on it forever.

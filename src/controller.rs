@@ -1,6 +1,6 @@
 use crate::bluetooth::BtControl;
 use crate::identity::{self, SelfIdentity};
-use crate::protocol::{ControlMsg, Endpoint, REJECT_HOTSPOT_REQUIRED};
+use crate::protocol::{ControlMsg, Endpoint, BT_CHUNK_BYTES, BT_DIRECT_MAX_BYTES, REJECT_HOTSPOT_REQUIRED};
 use crate::wifi_control::{self, WifiListener};
 use crate::{discovery, keyring, settings, transfer, wifi};
 use anyhow::{anyhow, Context, Result};
@@ -99,6 +99,10 @@ const PROBE_MAX_CHANNEL: u8 = 12;
 
 /// Message used for every user-initiated cancellation, so it can be told
 /// apart from a real failure.
+/// Longest one control-channel write may block. Same as `WRITE_TIMEOUT_MS` in
+/// Android's `ControlChannel.kt`.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 const CANCELLED: &str = "transfer cancelled";
 
 fn cancelled() -> anyhow::Error {
@@ -217,11 +221,27 @@ pub async fn run_controller(
     // Only runs while `link` is over Bluetooth -- the Wi-Fi control socket
     // already has TCP keepalive. `next_ping` is when the next `Ping` goes
     // out; once sent, `awaiting_pong` holds the deadline for a reply, and a
-    // miss is treated exactly like any other broken link.
-    const BT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
-    const BT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
+    // miss is treated exactly like any other broken link. The interval
+    // itself is jittered (see `bluetooth::jittered`) and widens the more the
+    // heartbeat has recently had to kill the link: if something external
+    // (typically the system's own Bluetooth audio stack) is colliding with
+    // us repeatedly, pinging less often gives it more room instead of us
+    // adding to the contention every few seconds. `heartbeat_misses` resets
+    // to 0 the moment a Pong actually arrives.
+    const BT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+    const BT_MAX_MISSES: u32 = 2;
     let mut next_ping: Option<std::time::Instant> = None;
     let mut awaiting_pong: Option<std::time::Instant> = None;
+    let mut heartbeat_misses: u32 = 0;
+
+    fn heartbeat_interval(misses: u32) -> Duration {
+        let secs = match misses {
+            0 => 25,
+            1 => 40,
+            _ => 60,
+        };
+        Duration::from_secs(secs)
+    }
 
     loop {
         if link.is_some() {
@@ -246,7 +266,8 @@ pub async fn run_controller(
             next_ping = None;
             awaiting_pong = None;
         } else if next_ping.is_none() && awaiting_pong.is_none() {
-            next_ping = Some(std::time::Instant::now() + BT_HEARTBEAT_INTERVAL);
+            let interval = crate::bluetooth::jittered(heartbeat_interval(heartbeat_misses));
+            next_ping = Some(std::time::Instant::now() + interval);
         }
         let ping_at = if is_bt_link { next_ping } else { None };
         let pong_deadline = if is_bt_link { awaiting_pong } else { None };
@@ -269,10 +290,11 @@ pub async fn run_controller(
                     } else {
                         link = None;
                         awaiting_pong = None;
+                        heartbeat_misses = heartbeat_misses.saturating_add(1);
                         let _ = ui_tx.send(UiEvent::DeviceStatus(
                             "Disconnected: Bluetooth heartbeat failed (reconnecting in the background)".into(),
                         ));
-                        reconnect_failures = 0;
+                        reconnect_failures = reconnect_failures.saturating_add(1);
                         next_reconnect = None;
                     }
                 }
@@ -288,12 +310,15 @@ pub async fn run_controller(
                 }
             } => {
                 awaiting_pong = None;
-                link = None;
-                let _ = ui_tx.send(UiEvent::DeviceStatus(
-                    "Disconnected: Bluetooth link stopped answering (reconnecting in the background)".into(),
-                ));
-                reconnect_failures = 0;
-                next_reconnect = None;
+                heartbeat_misses = heartbeat_misses.saturating_add(1);
+                if heartbeat_misses >= BT_MAX_MISSES {
+                    link = None;
+                    let _ = ui_tx.send(UiEvent::DeviceStatus(
+                        "Disconnected: Bluetooth link stopped answering (reconnecting in the background)".into(),
+                    ));
+                    reconnect_failures = reconnect_failures.saturating_add(1);
+                    next_reconnect = None;
+                }
             }
 
             _ = async {
@@ -378,6 +403,7 @@ pub async fn run_controller(
                         link = None;
                         next_ping = None;
                         awaiting_pong = None;
+                        heartbeat_misses = 0;
                         if let Err(e) = ensure_link_any(
                             &mut bt,
                             &me,
@@ -412,6 +438,7 @@ pub async fn run_controller(
                                 link = None;
                                 next_ping = None;
                                 awaiting_pong = None;
+                                heartbeat_misses = 0;
                                 let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Registered: {addr}")));
                                 if let Err(e) = ensure_link_any(
                                     &mut bt, &me, &mut device_addr, &mut device_id, &mut link, &ui_tx,
@@ -577,10 +604,14 @@ pub async fn run_controller(
                             let _ = ctrl.send(&ControlMsg::Pong { session_id }).await;
                         }
                         awaiting_pong = None;
+                        heartbeat_misses = 0;
                     }
-                    // Reply to our own heartbeat Ping: the link is alive.
+                    // Reply to our own heartbeat Ping: the link is alive,
+                    // and demonstrably so -- back the ping cadence off to
+                    // its fast baseline again.
                     Ok(ControlMsg::Pong { .. }) => {
                         awaiting_pong = None;
+                        heartbeat_misses = 0;
                     }
                     Ok(ControlMsg::HotspotStarting { .. }) => {
                         if !wifi::radio_enabled().await.unwrap_or(true) {
@@ -1096,6 +1127,10 @@ fn is_link_broken(e: &anyhow::Error) -> bool {
         || msg.contains("Connection reset")
         || msg.contains("not connected")
         || msg.contains("connect control profile")
+        || msg.contains("Connection timed out")
+        || msg.contains("Transport endpoint is not connected")
+        || msg.contains("Software caused connection abort")
+        || msg.contains("No route to host")
 }
 
 /// Which physical link a [`ControlChannel`] is running over. Purely for
@@ -1164,8 +1199,14 @@ impl ControlChannel {
     async fn send(&mut self, msg: &ControlMsg) -> Result<()> {
         let mut json = serde_json::to_vec(msg)?;
         json.push(b'\n');
-        self.writer.write_all(&json).await?;
-        self.writer.flush().await?;
+        // A dead RFCOMM link can leave a write pending forever; bound it.
+        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, async {
+            self.writer.write_all(&json).await?;
+            self.writer.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("{} control channel closed: write timed out", self.transport.label()))??;
         Ok(())
     }
 
@@ -1217,6 +1258,14 @@ impl ControlChannel {
     async fn recv_session(&mut self, session_id: &str) -> Result<ControlMsg> {
         loop {
             let msg = self.recv().await?;
+            // Keep answering the phone's heartbeat while a transfer owns the channel.
+            if let ControlMsg::Ping { session_id } = &msg {
+                let pong = ControlMsg::Pong {
+                    session_id: session_id.clone(),
+                };
+                self.send(&pong).await?;
+                continue;
+            }
             if msg.session_id() == session_id {
                 return Ok(msg);
             }
@@ -1800,6 +1849,10 @@ async fn send_session(
             port: TRANSFER_PORT,
         });
 
+    let use_bt_inline = ctrl.transport == Transport::Bluetooth
+        && size <= BT_DIRECT_MAX_BYTES
+        && hint.is_none();
+
     let offer = ControlMsg::SendOffer {
         session_id: session_id.to_string(),
         filename,
@@ -1807,6 +1860,7 @@ async fn send_session(
         sha256,
         key,
         endpoint: hint,
+        bt_inline: if use_bt_inline { Some(true) } else { None },
     };
     let _ = ui_tx.send(UiEvent::Status("Sending offer...".into()));
     tokio::select! {
@@ -1829,6 +1883,27 @@ async fn send_session(
         ControlMsg::Reject { reason, .. } => return Err(anyhow!("rejected by phone: {reason}")),
         ControlMsg::Cancel { .. } => return Err(anyhow!("cancelled by the phone")),
         other => return Err(anyhow!("unexpected reply: {other:?}")),
+    }
+
+    if use_bt_inline {
+        let _ = ui_tx.send(UiEvent::Status("Sending over Bluetooth...".into()));
+        let ptx = forward_progress(ui_tx);
+        send_file_bt_inline(ctrl, session_id, path, size, &ptx, cancel_rx).await?;
+        let done_wait = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match ctrl.recv_session(session_id).await? {
+                    ControlMsg::Done { ok, message, .. } => {
+                        return if ok { Ok(()) } else { Err(anyhow!("phone reported: {message}")) };
+                    }
+                    ControlMsg::Cancel { .. } => return Err(cancelled()),
+                    _ => {}
+                }
+            }
+        }).await;
+        return match done_wait {
+            Ok(r) => r,
+            Err(_) => Ok(()),
+        };
     }
 
     let stream = connect_to_phone(ctrl, session_id, guard, ui_tx, cancel_rx).await?;
@@ -1867,6 +1942,7 @@ async fn handle_receive_request(
         ssid,
         password,
         endpoint,
+        bt_inline,
         ..
     } = msg
     else {
@@ -1892,6 +1968,30 @@ async fn handle_receive_request(
         .ok();
         return Err(anyhow!("invalid filename in request"));
     };
+
+    if bt_inline == Some(true) && size <= BT_DIRECT_MAX_BYTES {
+        let dest_dir = settings::save_dir();
+        tokio::fs::create_dir_all(&dest_dir).await?;
+        let dest = unique_destination(&dest_dir, &safe_name).await;
+        ctrl.send(&ControlMsg::Accept { session_id: session_id.clone() }).await?;
+        let _ = ui_tx.send(UiEvent::Status(format!("Receiving {safe_name} over Bluetooth...")));
+        let ptx = forward_progress(ui_tx);
+        let result = receive_file_bt_inline(ctrl, &session_id, size, &sha256, &dest, &ptx, &mut cancel_rx).await;
+        match &result {
+            Ok(()) => {
+                ctrl.send(&ControlMsg::Done { session_id, ok: true, message: "ok".into() }).await.ok();
+                let _ = ui_tx.send(UiEvent::TransferFinished { ok: true, message: format!("Received {safe_name} (Bluetooth)") });
+            }
+            Err(e) if is_cancelled(e) => {
+                ctrl.send(&ControlMsg::Cancel { session_id }).await.ok();
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&dest).await;
+                ctrl.send(&ControlMsg::Done { session_id, ok: false, message: e.to_string() }).await.ok();
+            }
+        }
+        return result;
+    }
 
     let ssid = ssid.filter(|s| !s.is_empty());
     let password = password.filter(|p| !p.is_empty());
@@ -2001,8 +2101,16 @@ async fn receive_session(
         .ip
         .ok_or_else(|| anyhow!("no local IPv4 address available to receive on"))?;
 
-    let listener = TcpListener::bind((my_ip, TRANSFER_PORT))
-        .await
+    // The port can stay busy for a moment after the previous transfer.
+    let mut bound = TcpListener::bind((my_ip, TRANSFER_PORT)).await;
+    for _ in 0..5 {
+        if bound.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        bound = TcpListener::bind((my_ip, TRANSFER_PORT)).await;
+    }
+    let listener = bound
         .with_context(|| format!("failed to listen on {my_ip}:{TRANSFER_PORT}"))?;
 
     let ready = ControlMsg::ReceiveReady {
@@ -2033,4 +2141,105 @@ async fn receive_session(
         PHONE_CONNECT_TIMEOUT,
     )
     .await
+}
+
+/// Streams a small (<= 1 MiB) file inline over Bluetooth RFCOMM control channel.
+async fn send_file_bt_inline(
+    ctrl: &mut ControlChannel,
+    session_id: &str,
+    path: &Path,
+    size: u64,
+    progress: &mpsc::UnboundedSender<f64>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; BT_CHUNK_BYTES];
+    let mut seq: u32 = 0;
+    let mut sent: u64 = 0;
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(cancelled());
+        }
+        let n = tokio::select! {
+            _ = cancel_rx.changed() => return Err(cancelled()),
+            r = f.read(&mut buf) => r?,
+        };
+        if n == 0 {
+            break;
+        }
+        let chunk = ControlMsg::BtFileChunk {
+            session_id: session_id.to_string(),
+            seq,
+            data: crate::clipboard::b64_encode(&buf[..n]),
+        };
+        tokio::select! {
+            _ = cancel_rx.changed() => return Err(cancelled()),
+            r = ctrl.send(&chunk) => r?,
+        }
+        seq += 1;
+        sent += n as u64;
+        if size > 0 {
+            let _ = progress.send((sent as f64 / size as f64).clamp(0.0, 1.0));
+        }
+    }
+    Ok(())
+}
+
+/// Receives a small (<= 1 MiB) file inline over Bluetooth RFCOMM control channel.
+async fn receive_file_bt_inline(
+    ctrl: &mut ControlChannel,
+    session_id: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest: &Path,
+    progress: &mpsc::UnboundedSender<f64>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await?;
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let mut next_seq: u32 = 0;
+
+    while received < expected_size {
+        let msg = tokio::select! {
+            _ = cancel_rx.changed() => return Err(cancelled()),
+            r = tokio::time::timeout(Duration::from_secs(30), ctrl.recv_session(session_id)) => {
+                r.map_err(|_| anyhow!("Bluetooth file transfer timed out"))??
+            }
+        };
+        match msg {
+            ControlMsg::BtFileChunk { seq, data, .. } => {
+                if seq != next_seq {
+                    return Err(anyhow!("Bluetooth chunk out of order (expected {next_seq}, got {seq})"));
+                }
+                let bytes = crate::clipboard::b64_decode(&data)
+                    .ok_or_else(|| anyhow!("corrupt base64 chunk in Bluetooth transfer"))?;
+                if received + bytes.len() as u64 > expected_size {
+                    return Err(anyhow!("received more data than announced"));
+                }
+                out.write_all(&bytes).await?;
+                hasher.update(&bytes);
+                received += bytes.len() as u64;
+                next_seq += 1;
+                if expected_size > 0 {
+                    let _ = progress.send((received as f64 / expected_size as f64).clamp(0.0, 1.0));
+                }
+            }
+            ControlMsg::Cancel { .. } => return Err(cancelled()),
+            ControlMsg::Done { ok: false, message, .. } => {
+                return Err(anyhow!("phone reported: {message}"));
+            }
+            _ => {}
+        }
+    }
+    out.flush().await?;
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(anyhow!("checksum mismatch on Bluetooth transfer"));
+    }
+    Ok(())
 }

@@ -21,6 +21,7 @@ mod protocol;
 mod settings;
 mod transfer;
 mod wifi;
+mod wifi_clip;
 mod wifi_control;
 
 use controller::{AppCommand, UiEvent};

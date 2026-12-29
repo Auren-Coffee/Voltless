@@ -2,6 +2,51 @@
 
 Nothing was built or compiled. Please build both projects and watch for compile errors first.
 
+## Round 5: clipboard dial failing with "Operation already in progress (os error 114)"
+
+**Your log:**
+```
+airdrop-lan: Clipboard: phone not reachable over Bluetooth yet (SDP connect failed: Operation already in progress (os error 114))
+```
+
+`os error 114` is Linux's `EALREADY`: some *other* connect() to the same
+Bluetooth device was already in flight at the exact moment Voltless's own
+SDP/RFCOMM socket tried to connect. Since you mentioned you also use the
+laptop as the phone's Bluetooth audio output, this is almost certainly your
+audio stack (PipeWire/BlueZ A2DP or HFP) renegotiating the link at that
+instant -- our own `with_bt_dial` lock only serializes *Voltless's own*
+Bluetooth connects against each other, it has no way to see or wait on an
+unrelated process's connect. This also explains "Bluetooth connection
+failing even though paired and connected, and audio never disconnects":
+audio reconnects are usually near-instant and don't race anything, but
+Voltless's own dials (clipboard, and occasionally the control channel) can
+land in that same narrow window.
+
+### What changed
+- **`src/bluetooth.rs`:** new `is_transient_connect_race` + `retry_transient_race`.
+  Recognizes this specific condition (raw `EALREADY`/errno 114 from socket
+  connects, or "already in progress" in bluetoothd's own D-Bus wording from
+  `connect_profile`) and retries up to 3 times with a short growing pause
+  (350 ms, 700 ms) *only* for that condition -- any other failure (device
+  truly out of range, refused, timed out) still fails immediately as before.
+- Applied at every Bluetooth connect site that can hit this race:
+  - the SDP lookup (`find_rfcomm_channels_for`) -- the exact call in your log
+  - the control channel's `connect_profile` (`bluetooth.rs::connect_locked`)
+  - the clipboard's `connect_profile` and its raw RFCOMM fallback
+    (`clipboard.rs::dial_locked`)
+
+### Still worth checking
+- If this still happens *repeatedly* (not just once in a while), it may mean
+  the audio link is reconnecting far more often than expected -- worth a
+  quick look at `pactl list cards` / `wpctl status` or `journalctl -u
+  bluetooth` around a failure to see if A2DP/HFP is cycling unusually often.
+- The retry window (3 tries, up to ~1 s total extra delay) is deliberately
+  short so a *real* "phone is out of range" failure isn't held up noticeably.
+  If your logs show this error needing more than 2-3 attempts to clear, that
+  points to something holding the audio link in a connecting state longer
+  than normal rather than a one-off race, and is worth sending me the
+  `dmesg`/`btmon` output from around one of those failures.
+
 ## Round 4: Bluetooth link stability (MediaTek MT7921-class combo chips)
 
 **Symptom reported:** the Bluetooth control link disconnects repeatedly during

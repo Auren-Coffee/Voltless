@@ -49,7 +49,7 @@ const CHUNK_BYTES: usize = 12 * 1024;
 /// Longest accepted line. A full chunk line is ~16.5 KB.
 const MAX_LINE: usize = 64 * 1024;
 const MAX_CHUNKS: u32 = 4096;
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest we wait for the next chunk of a transfer already under way.
@@ -232,6 +232,11 @@ enum ClipMsg {
         #[serde(default)]
         message: String,
     },
+    /// Phone -> laptop over Bluetooth only: pairing key for the encrypted Wi-Fi clipboard link.
+    ClipKey {
+        key: String,
+        port: u16,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -409,13 +414,17 @@ pub async fn run(
         sync_enabled,
     };
 
-    let mut links: Vec<(u64, mpsc::UnboundedSender<Arc<ClipPayload>>)> = Vec::new();
+    let mut links: Vec<(u64, mpsc::UnboundedSender<Arc<ClipPayload>>, bool)> = Vec::new();
     let mut pending: Option<(Arc<ClipPayload>, Instant)> = None;
     let mut dialing = false;
     let mut backoff_until: Option<Instant> = None;
     let mut fail_count: u32 = 0;
     let mut last_retry_sha: Option<String> = None;
     let mut next_id: u64 = 1;
+    let mut wifi_key: Option<[u8; 32]> = crate::wifi_clip::load_key();
+    let mut wifi_port: u16 = crate::wifi_clip::DEFAULT_PORT;
+    let mut wifi_active = false;
+    let mut wifi_next_try = Instant::now();
     let mut tick = tokio::time::interval(HUB_TICK);
 
     loop {
@@ -424,6 +433,12 @@ pub async fn run(
                 let Some(ClipCmd::Send { payload, manual }) = cmd else { break };
                 let payload = Arc::new(payload);
                 if deliver(&mut links, &payload) {
+                    continue;
+                }
+                if payload.data.len() as u64 > crate::protocol::BT_DIRECT_MAX_BYTES && !links.iter().any(|(_, _, w)| *w) {
+                    let _ = evt_tx.send(ClipEvent::Error(
+                        "Clipboard item > 1 MB requires Wi-Fi/hotspot link (skipped over Bluetooth to save battery).".into(),
+                    ));
                     continue;
                 }
                 if manual {
@@ -441,8 +456,8 @@ pub async fn run(
             msg = hub_rx.recv() => {
                 let Some(msg) = msg else { break };
                 match msg {
-                    HubMsg::LinkUp { id, out, name } => {
-                        links.push((id, out));
+                    HubMsg::LinkUp { id, out, name, is_wifi } => {
+                        links.push((id, out, is_wifi));
                         fail_count = 0;
                         backoff_until = None;
                         let _ = evt_tx.send(ClipEvent::Link(Some(name)));
@@ -451,7 +466,7 @@ pub async fn run(
                         }
                     }
                     HubMsg::LinkDown { id, unsent } => {
-                        links.retain(|(i, _)| *i != id);
+                        links.retain(|(i, _, _)| *i != id);
                         if links.is_empty() {
                             let _ = evt_tx.send(ClipEvent::Link(None));
                         }
@@ -498,6 +513,15 @@ pub async fn run(
                             }
                         }
                     }
+                    HubMsg::WifiKeyReceived { key, port } => {
+                        wifi_key = Some(key);
+                        wifi_port = port;
+                        wifi_next_try = Instant::now();
+                    }
+                    HubMsg::WifiLinkDone => {
+                        wifi_active = false;
+                        wifi_next_try = Instant::now() + Duration::from_secs(15);
+                    }
                 }
             }
 
@@ -525,6 +549,20 @@ pub async fn run(
             }
 
             _ = tick.tick() => {
+                if !wifi_active && Instant::now() >= wifi_next_try && !crate::bluetooth::TRANSFER_ACTIVE.load(Ordering::SeqCst) {
+                    if let (Some(key), Some(host)) = (wifi_key, known_phone_ip()) {
+                        wifi_active = true;
+                        let id = next_id;
+                        next_id += 1;
+                        let ctx_w = ctx.clone();
+                        tokio::spawn(async move {
+                            run_wifi_link(host, wifi_port, key, id, ctx_w.clone()).await;
+                            let _ = ctx_w.hub_tx.send(HubMsg::WifiLinkDone);
+                        });
+                    } else {
+                        wifi_next_try = Instant::now() + Duration::from_secs(10);
+                    }
+                }
                 if let Some((_, since)) = &pending {
                     let too_old = since.elapsed() > PENDING_MAX_AGE && !dialing;
                     let gave_up = fail_count >= MAX_DIAL_FAILURES && !dialing && links.is_empty();
@@ -596,6 +634,7 @@ enum HubMsg {
         id: u64,
         out: mpsc::UnboundedSender<Arc<ClipPayload>>,
         name: String,
+        is_wifi: bool,
     },
     LinkDown {
         id: u64,
@@ -605,6 +644,8 @@ enum HubMsg {
     /// `Ok(None)`: connect_profile succeeded, the stream comes via the profile
     /// handle. `Ok(Some)`: a direct RFCOMM stream.
     DialDone(Result<Option<RfcommStream>, String>),
+    WifiKeyReceived { key: [u8; 32], port: u16 },
+    WifiLinkDone,
 }
 
 #[derive(Clone)]
@@ -617,10 +658,21 @@ struct LinkCtx {
 
 /// Hands `payload` to the newest live link. Dead links are dropped.
 fn deliver(
-    links: &mut Vec<(u64, mpsc::UnboundedSender<Arc<ClipPayload>>)>,
+    links: &mut Vec<(u64, mpsc::UnboundedSender<Arc<ClipPayload>>, bool)>,
     payload: &Arc<ClipPayload>,
 ) -> bool {
-    while let Some((_, tx)) = links.last() {
+    // Always prefer an active Wi-Fi clipboard link regardless of payload size.
+    if let Some(pos) = links.iter().rposition(|(_, _, is_wifi)| *is_wifi) {
+        if links[pos].1.send(payload.clone()).is_ok() {
+            return true;
+        }
+        links.remove(pos);
+    }
+    // Enforce the 1 MiB Bluetooth rule: never jam Bluetooth with > 1 MiB clipboard payloads.
+    if payload.data.len() as u64 > crate::protocol::BT_DIRECT_MAX_BYTES {
+        return false;
+    }
+    while let Some((_, tx, _)) = links.last() {
         if tx.send(payload.clone()).is_ok() {
             return true;
         }
@@ -665,9 +717,21 @@ async fn dial(adapter: &Adapter) -> Result<Option<RfcommStream>> {
 }
 
 async fn dial_locked(addr: Address, device: &bluer::Device) -> Result<Option<RfcommStream>> {
-    if let Ok(Ok(())) =
-        tokio::time::timeout(Duration::from_secs(12), device.connect_profile(&CLIP_UUID)).await
-    {
+    // Same EALREADY/"already in progress" race the SDP lookup below guards
+    // against -- most often the system's own Bluetooth audio stack (A2DP/
+    // HFP) renegotiating the link at the exact moment we dial. Retried here
+    // too so a brief collision doesn't force the slower SDP+raw-RFCOMM
+    // fallback path when a plain retry of `connect_profile` would have
+    // worked directly.
+    let profile_connected = crate::bluetooth::retry_transient_race(|| async {
+        tokio::time::timeout(Duration::from_secs(12), device.connect_profile(&CLIP_UUID))
+            .await
+            .map_err(|_| anyhow!("connect_profile timed out"))?
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .is_ok();
+    if profile_connected {
         return Ok(None);
     }
 
@@ -677,11 +741,17 @@ async fn dial_locked(addr: Address, device: &bluer::Device) -> Result<Option<Rfc
     }
     let mut last: Option<anyhow::Error> = None;
     for channel in channels {
-        let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
-        match tokio::time::timeout(Duration::from_secs(6), RfcommStream::connect(sa)).await {
-            Ok(Ok(stream)) => return Ok(Some(stream)),
-            Ok(Err(e)) => last = Some(anyhow!("RFCOMM channel {channel} refused: {e}")),
-            Err(_) => last = Some(anyhow!("RFCOMM channel {channel} timed out")),
+        let attempt = crate::bluetooth::retry_transient_race(|| async move {
+            let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
+            tokio::time::timeout(Duration::from_secs(6), RfcommStream::connect(sa))
+                .await
+                .map_err(|_| anyhow!("RFCOMM channel {channel} timed out"))?
+                .map_err(|e| anyhow!("RFCOMM channel {channel} refused: {e}"))
+        })
+        .await;
+        match attempt {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(e) => last = Some(e),
         }
     }
     Err(last.unwrap_or_else(|| anyhow!("could not open the clipboard channel")))
@@ -959,6 +1029,7 @@ async fn reader_loop(
                     id,
                     out: out_tx.clone(),
                     name,
+                    is_wifi: false,
                 });
             }
 
@@ -1067,6 +1138,17 @@ async fn reader_loop(
                 message,
             } if authed => {
                 let _ = ack_tx.send((ack_id, ok, message));
+            }
+
+            ClipMsg::ClipKey { key, port } if authed => {
+                if let Some(raw) = b64_decode(&key) {
+                    if raw.len() == 32 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&raw);
+                        crate::wifi_clip::save_key(&arr);
+                        let _ = ctx.hub_tx.send(HubMsg::WifiKeyReceived { key: arr, port });
+                    }
+                }
             }
 
             // Anything before the handshake, or a newer message type: ignore.
@@ -1186,4 +1268,120 @@ mod tests {
         let j = serde_json::to_string(&m).unwrap();
         assert_eq!(j, r#"{"ClipAck":{"id":"x","ok":true,"message":""}}"#);
     }
+}
+
+fn known_phone_ip() -> Option<String> {
+    let ep = crate::identity::only_known_device()?.last_endpoint?;
+    let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(&ep).trim();
+    if host.is_empty() { None } else { Some(host.to_string()) }
+}
+
+async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx: LinkCtx) {
+    let Ok((mut rd, mut wr)) = crate::wifi_clip::connect(&host, port, &pair_key).await else {
+        return;
+    };
+    let hello = ClipMsg::ClipHello {
+        device_id: ctx.my_id.to_string(),
+        name: local_name(),
+        version: PROTOCOL_VERSION,
+    };
+    let Ok(line) = serde_json::to_string(&hello) else { return };
+    if wr.write_line(&line).await.is_err() {
+        return;
+    }
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Arc<ClipPayload>>();
+    let mut authed = false;
+    let mut incoming: Option<Incoming> = None;
+    let mut keepalive = tokio::time::interval(crate::wifi_clip::KEEPALIVE_INTERVAL);
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => {
+                if wr.write_line("").await.is_err() {
+                    break;
+                }
+            }
+            maybe_out = out_rx.recv(), if authed => {
+                let Some(payload) = maybe_out else { break };
+                let clip_id = Uuid::new_v4().to_string();
+                let chunks = payload.data.chunks(CHUNK_BYTES).count() as u32;
+                let meta = ClipMsg::ClipMeta {
+                    id: clip_id.clone(),
+                    kind: payload.kind.wire().to_string(),
+                    mime: payload.mime.clone(),
+                    size: payload.data.len() as u64,
+                    sha256: payload.sha256.clone(),
+                    chunks,
+                    auto: payload.auto,
+                };
+                let Ok(ml) = serde_json::to_string(&meta) else { break };
+                if wr.write_line(&ml).await.is_err() { break; }
+                let mut ok_write = true;
+                for (seq, chunk) in payload.data.chunks(CHUNK_BYTES).enumerate() {
+                    let msg = ClipMsg::ClipChunk {
+                        id: clip_id.clone(),
+                        seq: seq as u32,
+                        data: b64_encode(chunk),
+                    };
+                    if let Ok(cl) = serde_json::to_string(&msg) {
+                        if wr.write_line(&cl).await.is_err() { ok_write = false; break; }
+                    }
+                }
+                if !ok_write { break; }
+                let _ = ctx.evt_tx.send(ClipEvent::Info(format!("Sent {} over Wi-Fi", payload.describe())));
+            }
+            res = rd.read_line(MAX_LINE) => {
+                let Ok(Some(raw)) = res else { break };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() { continue; }
+                let Ok(msg) = serde_json::from_str::<ClipMsg>(trimmed) else { continue };
+                match msg {
+                    ClipMsg::ClipHello { name, .. } if !authed => {
+                        authed = true;
+                        let _ = ctx.hub_tx.send(HubMsg::LinkUp {
+                            id,
+                            out: out_tx.clone(),
+                            name,
+                            is_wifi: true,
+                        });
+                    }
+                    ClipMsg::ClipMeta { id: cid, kind, mime, size, sha256, chunks, auto } if authed => {
+                        incoming = None;
+                        if let Ok(k) = validate_meta(&kind, &mime, size, chunks, &sha256) {
+                            if !(auto && !ctx.sync_enabled.load(Ordering::Relaxed)) {
+                                incoming = Some(Incoming {
+                                    id: cid, kind: k, mime, size: size as usize,
+                                    sha256: sha256.to_ascii_lowercase(), chunks, next_seq: 0,
+                                    auto, buf: Vec::with_capacity(size as usize),
+                                });
+                            }
+                        }
+                    }
+                    ClipMsg::ClipChunk { id: cid, seq, data } if authed => {
+                        if let Some(inc) = incoming.as_mut() {
+                            if inc.id == cid && seq == inc.next_seq {
+                                if let Some(bytes) = b64_decode(&data) {
+                                    if inc.buf.len() + bytes.len() <= inc.size {
+                                        inc.buf.extend_from_slice(&bytes);
+                                        inc.next_seq += 1;
+                                        if inc.next_seq == inc.chunks {
+                                            let done = incoming.take().unwrap();
+                                            let ack = finish_incoming(done, &ctx);
+                                            if let Ok(al) = serde_json::to_string(&ack) {
+                                                let _ = wr.write_line(&al).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = ctx.hub_tx.send(HubMsg::LinkDown { id, unsent: None });
 }

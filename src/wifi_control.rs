@@ -35,8 +35,16 @@ pub struct WifiListener {
 
 impl WifiListener {
     pub async fn bind() -> Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", CONTROL_PORT))
-            .await
+        // A previous instance may still be shutting down: retry before giving up.
+        let mut bound = TcpListener::bind(("0.0.0.0", CONTROL_PORT)).await;
+        for _ in 0..5 {
+            if bound.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            bound = TcpListener::bind(("0.0.0.0", CONTROL_PORT)).await;
+        }
+        let listener = bound
             .with_context(|| format!("failed to listen on 0.0.0.0:{CONTROL_PORT}"))?;
         Ok(Self { listener })
     }

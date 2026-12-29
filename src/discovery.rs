@@ -61,7 +61,7 @@ impl Advertiser {
         let mut properties = HashMap::new();
         properties.insert(TXT_ID.to_string(), device_id.to_string());
         properties.insert(TXT_NAME.to_string(), device_name.to_string());
-        properties.insert(TXT_TRANSPORTS.to_string(), "wifi".to_string());
+        properties.insert(TXT_TRANSPORTS.to_string(), "wifi,bluetooth".to_string());
 
         // "" as the host IP tells mdns-sd to enumerate this machine's own
         // interface addresses itself, which is what we want: we never
