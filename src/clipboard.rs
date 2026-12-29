@@ -549,7 +549,7 @@ pub async fn run(
             }
 
             _ = tick.tick() => {
-                if !wifi_active && Instant::now() >= wifi_next_try && !crate::bluetooth::TRANSFER_ACTIVE.load(Ordering::SeqCst) {
+                if !wifi_active && Instant::now() >= wifi_next_try && !crate::bluetooth::radios_busy() {
                     if let (Some(key), Some(host)) = (wifi_key, known_phone_ip()) {
                         wifi_active = true;
                         let id = next_id;
@@ -597,7 +597,7 @@ fn try_start_dial(
     if backoff_until.is_some_and(|t| Instant::now() < t) {
         return;
     }
-    if crate::bluetooth::TRANSFER_ACTIVE.load(Ordering::SeqCst) {
+    if crate::bluetooth::radios_busy() {
         return;
     }
     *dialing = true;

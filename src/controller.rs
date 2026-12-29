@@ -57,9 +57,9 @@ const CONNECT_AFTER_JOIN: Duration = Duration::from_secs(20);
 /// joining a hotspot.
 const HOTSPOT_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// How long the phone may take to answer an offer. The phone asks its user,
-/// which can take up to a minute, so this is generous.
-const ACCEPT_REPLY_TIMEOUT: Duration = Duration::from_secs(130);
+/// How long the phone may take to answer an offer. The phone keeps asking its
+/// user for up to 30 minutes, so its reply always arrives before this.
+const ACCEPT_REPLY_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 
 /// Total time we wait, after the phone accepted, for it to give us a network
 /// endpoint we can actually reach (it may first try the shared network, then
@@ -1877,6 +1877,7 @@ async fn send_session(
     }
 
     let _ = ui_tx.send(UiEvent::Status("Waiting for phone to accept...".into()));
+    let waiting = crate::bluetooth::AwaitingPeer::new();
     let reply = tokio::select! {
         _ = cancel_rx.changed() => return Err(cancelled()),
         result = tokio::time::timeout(ACCEPT_REPLY_TIMEOUT, ctrl.recv_session(session_id)) => match result {
@@ -1884,6 +1885,7 @@ async fn send_session(
             Err(_) => return Err(anyhow!("the phone did not answer in time")),
         },
     };
+    drop(waiting);
     match reply {
         ControlMsg::Accept { .. } => {}
         ControlMsg::Reject { reason, .. } => return Err(anyhow!("rejected by phone: {reason}")),
@@ -1961,8 +1963,6 @@ async fn handle_receive_request(
             "handle_receive_request called with a non-ReceiveRequest message"
         ));
     };
-    let _busy = crate::bluetooth::TransferGuard::new();
-
     // Filenames are sanitized to a bare file name (no path components) to
     // prevent path traversal into arbitrary destinations, and a colliding
     // name is never silently overwritten.
@@ -1981,8 +1981,12 @@ async fn handle_receive_request(
     };
 
     if bt_inline == Some(true) && size <= BT_DIRECT_MAX_BYTES {
+        if !ask_user(ctrl, &session_id, &safe_name, size, ui_tx, &mut cancel_rx).await? {
+            return decline(ctrl, session_id, &safe_name, ui_tx).await;
+        }
+        let _busy = crate::bluetooth::TransferGuard::new();
         let dest_dir = settings::save_dir();
-        tokio::fs::create_dir_all(&dest_dir).await?;
+        ensure_save_dir(ctrl, &session_id, &dest_dir).await?;
         let dest = unique_destination(&dest_dir, &safe_name).await;
         ctrl.send(&ControlMsg::Accept {
             session_id: session_id.clone(),
@@ -2040,8 +2044,8 @@ async fn handle_receive_request(
     // either we are already on the hotspot it named, or (no credentials) we
     // share a subnet with the address it hinted. Otherwise ask for hotspot
     // credentials; the phone re-sends the request with them.
-    let status = wifi::current_status().await.unwrap_or_default();
-    let on_target = match ssid.as_deref() {
+    let mut status = wifi::current_status().await.unwrap_or_default();
+    let mut on_target = match ssid.as_deref() {
         Some(want) => {
             status.ip.is_some() && wifi::matches_registered_hotspot(&status, Some(want), None)
         }
@@ -2062,11 +2066,21 @@ async fn handle_receive_request(
         return Ok(());
     }
 
+    if !ask_user(ctrl, &session_id, &safe_name, size, ui_tx, &mut cancel_rx).await? {
+        return decline(ctrl, session_id, &safe_name, ui_tx).await;
+    }
+    let _busy = crate::bluetooth::TransferGuard::new();
+    // The answer may have taken a while: look at the network again.
+    if let Some(want) = ssid.as_deref() {
+        status = wifi::current_status().await.unwrap_or_default();
+        on_target =
+            status.ip.is_some() && wifi::matches_registered_hotspot(&status, Some(want), None);
+    }
+
     let dest_dir = settings::save_dir();
-    tokio::fs::create_dir_all(&dest_dir).await?;
+    ensure_save_dir(ctrl, &session_id, &dest_dir).await?;
     let dest = unique_destination(&dest_dir, &safe_name).await;
 
-    // MVP policy: auto-accept. A future version could prompt via the UI here.
     let accept_msg = ControlMsg::Accept {
         session_id: session_id.clone(),
     };
@@ -2122,6 +2136,83 @@ async fn handle_receive_request(
         }
     }
     result
+}
+
+/// Puts the Accept / Decline question to the user and waits, while still
+/// answering the phone's heartbeat and noticing if it withdraws the file or
+/// the link drops (either one takes the question down).
+async fn ask_user(
+    ctrl: &mut ControlChannel,
+    session_id: &str,
+    name: &str,
+    size: u64,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    let _ = ui_tx.send(UiEvent::Status(format!("Accept {name} from your phone?")));
+    let question = tokio::time::timeout(
+        crate::prompt::DECISION_TIMEOUT,
+        crate::prompt::ask(name, size),
+    );
+    tokio::pin!(question);
+    loop {
+        let msg = tokio::select! {
+            answer = &mut question => return Ok(match answer {
+                Ok(Some(accept)) => accept,
+                Ok(None) => {
+                    eprintln!("voltless: could not show the Accept/Decline question; declining");
+                    false
+                }
+                Err(_) => false,
+            }),
+            _ = cancel_rx.changed() => return Err(cancelled()),
+            msg = ctrl.recv() => msg?,
+        };
+        match msg {
+            ControlMsg::Ping { session_id } => {
+                ctrl.send(&ControlMsg::Pong { session_id }).await?;
+            }
+            ControlMsg::Cancel { session_id: s } if s == session_id => return Err(cancelled()),
+            ControlMsg::Done {
+                session_id: s,
+                ok: false,
+                message,
+            } if s == session_id => return Err(anyhow!("phone reported: {message}")),
+            _ => {}
+        }
+    }
+}
+
+/// Creates the download folder, telling the phone if that is impossible.
+async fn ensure_save_dir(ctrl: &mut ControlChannel, session_id: &str, dir: &Path) -> Result<()> {
+    if let Err(e) = tokio::fs::create_dir_all(dir).await {
+        ctrl.send(&ControlMsg::Reject {
+            session_id: session_id.to_string(),
+            reason: format!("cannot use the save folder: {e}"),
+        })
+        .await
+        .ok();
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+async fn decline(
+    ctrl: &mut ControlChannel,
+    session_id: String,
+    name: &str,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> Result<()> {
+    ctrl.send(&ControlMsg::Reject {
+        session_id,
+        reason: "declined on the laptop".into(),
+    })
+    .await?;
+    let _ = ui_tx.send(UiEvent::TransferFinished {
+        ok: false,
+        message: format!("Declined {name}"),
+    });
+    Ok(())
 }
 
 async fn receive_session(

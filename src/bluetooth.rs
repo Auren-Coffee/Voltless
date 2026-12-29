@@ -54,6 +54,30 @@ pub async fn with_bt_dial<T, F: std::future::Future<Output = T>>(fut: F) -> T {
 /// backend waits instead of dialling Bluetooth in the middle of one.
 pub static TRANSFER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Set while a send only waits for the phone's user to answer: nothing is
+/// moving, so clipboard links may still be opened.
+pub static AWAITING_PEER: AtomicBool = AtomicBool::new(false);
+
+/// True while file data (or its setup) is actually using the radios.
+pub fn radios_busy() -> bool {
+    TRANSFER_ACTIVE.load(Ordering::SeqCst) && !AWAITING_PEER.load(Ordering::SeqCst)
+}
+
+pub struct AwaitingPeer;
+
+impl AwaitingPeer {
+    pub fn new() -> Self {
+        AWAITING_PEER.store(true, Ordering::SeqCst);
+        AwaitingPeer
+    }
+}
+
+impl Drop for AwaitingPeer {
+    fn drop(&mut self) {
+        AWAITING_PEER.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Marks a transfer as running for as long as it is alive.
 pub struct TransferGuard;
 

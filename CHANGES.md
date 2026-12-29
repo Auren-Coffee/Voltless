@@ -1,5 +1,11 @@
 # Voltless connection / clipboard fixes
 
+## Accept / Decline on the laptop
+
+- Files from the phone are no longer accepted automatically. A window that cannot be closed and a critical notification ask Accept or Decline (`src/prompt.rs`).
+- Both sides now wait up to 30 minutes for the answer. Update the laptop and the phone together.
+- Optional tools: `notify-send` 0.7.10+ for notification buttons, `gdbus` to remove the notification once answered.
+
 Nothing was built or compiled. Please build both projects and watch for compile errors first.
 
 ## Round 5: clipboard dial failing with "Operation already in progress (os error 114)"

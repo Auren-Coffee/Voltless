@@ -17,6 +17,7 @@ mod discovery;
 mod identity;
 mod instance;
 mod keyring;
+mod prompt;
 mod protocol;
 mod settings;
 mod transfer;
@@ -500,6 +501,16 @@ fn install_icon() {
 }
 
 fn main() -> glib::ExitCode {
+    // The Accept / Decline window (see prompt.rs). Checked first: its arguments
+    // contain a file name chosen by the sender, and it must not touch the
+    // running instance.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a.to_str() == Some("--prompt"))
+    {
+        std::process::exit(prompt::run_window());
+    }
+
     // `--background` (or `--hidden`/`--daemon`): the backend only, with no GTK
     // at all (see daemon.rs). This is what autostart runs, and what the window
     // hands over to when it is closed.
@@ -516,8 +527,17 @@ fn main() -> glib::ExitCode {
     // Window mode. If the background daemon is running it owns the phone link:
     // ask it to leave (and wait for it) before taking over. If another window
     // is already open, GApplication below just raises that one.
-    if instance::claim(instance::Role::Gui) == instance::Claim::Free {
-        instance::serve(instance::Role::Gui);
+    match instance::claim(instance::Role::Gui) {
+        instance::Claim::Free => {
+            instance::serve(instance::Role::Gui);
+        }
+        // The daemon only refuses to leave while its Accept / Decline question
+        // is open: answer that first, then open the app again.
+        instance::Claim::Running(instance::Role::Daemon) => {
+            eprintln!("airdrop-lan: answer the incoming file question first");
+            return glib::ExitCode::SUCCESS;
+        }
+        instance::Claim::Running(_) => {}
     }
 
     let app = Application::builder()
@@ -1141,7 +1161,11 @@ fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
     // instead: the same program re-executed without a GUI. If a transfer is
     // running right now, hide the window and hand over once it finishes.
     window.connect_close_request(|w| {
-        if bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        let busy = || {
+            bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+                || prompt::PENDING.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        if busy() {
             w.set_visible(false);
             let window = w.clone();
             glib::timeout_add_seconds_local(2, move || {
@@ -1149,7 +1173,7 @@ fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
                 if window.is_visible() {
                     return glib::ControlFlow::Break;
                 }
-                if bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                if busy() {
                     return glib::ControlFlow::Continue;
                 }
                 hand_over_to_daemon();

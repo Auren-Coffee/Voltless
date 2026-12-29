@@ -128,7 +128,9 @@ pub fn serve(me: Role) -> bool {
                 }
                 let asker = line.trim().strip_prefix("hello ").and_then(Role::from_word);
                 match (me, asker) {
-                    (Role::Daemon, Some(Role::Gui)) => {
+                    (Role::Daemon, Some(Role::Gui))
+                        if !crate::prompt::PENDING.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
                         // The GUI is starting: give way.
                         let _ = writeln!(stream, "bye");
                         let _ = stream.flush();
