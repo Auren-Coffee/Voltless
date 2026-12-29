@@ -27,7 +27,7 @@ Code: `clipboard/` (`ClipProtocol`, `ClipboardAccess`, `ClipManager`, `Clipboard
 
 ## Build (GitHub Actions only)
 
-Push the contents of this folder as the repository root; `.github/workflows/build-apk.yml` builds `app-release.apk` (signed with the debug key, like ConnectTimer) and uploads it as the `Voltless-release-apk` artifact. No Gradle wrapper jar is included; CI uses Gradle 8.9.
+Push the contents of this folder as the repository root; `.github/workflows/build-apk.yml` builds `voltless.apk` (signed with the debug key, like ConnectTimer) and uploads it as the `Voltless-release-apk` artifact. No Gradle wrapper jar is included; CI uses Gradle 8.9.
 
 ## Layout
 
