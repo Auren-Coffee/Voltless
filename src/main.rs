@@ -534,14 +534,14 @@ fn main() -> glib::ExitCode {
         // The daemon only refuses to leave while its Accept / Decline question
         // is open: answer that first, then open the app again.
         instance::Claim::Running(instance::Role::Daemon) => {
-            eprintln!("airdrop-lan: answer the incoming file question first");
+            eprintln!("voltless: answer the incoming file question first");
             return glib::ExitCode::SUCCESS;
         }
         instance::Claim::Running(_) => {}
     }
 
     let app = Application::builder()
-        .application_id("dev.local.airdrop-lan")
+        .application_id("io.github.auren-coffee.voltless")
         .build();
 
     // Ctrl+Q quits for good (no background daemon afterwards). Closing the
@@ -568,7 +568,7 @@ fn main() -> glib::ExitCode {
         MAIN_WINDOW.with(|w| *w.borrow_mut() = Some(win));
     });
     // Our own flags are handled above; GApplication must not see them.
-    app.run_with_args(&["airdrop-lan"])
+    app.run_with_args(&["voltless"])
 }
 
 /// User-selectable appearance. `System` follows the desktop light/dark setting.
@@ -611,7 +611,7 @@ thread_local! {
 /// Replaces this process with the background daemon. Returns only on failure.
 fn hand_over_to_daemon() {
     let err = instance::exec_daemon();
-    eprintln!("airdrop-lan: could not start the background daemon: {err}");
+    eprintln!("voltless: could not start the background daemon: {err}");
 }
 
 /// Where the chosen appearance is remembered (separate from settings.json so

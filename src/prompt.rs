@@ -185,7 +185,7 @@ async fn notification_prompt(name: &str, size: &str) -> Option<bool> {
     None
 }
 
-/// `airdrop-lan --prompt <name> <size>`: the question window. The answer is
+/// `voltless --prompt <name> <size>`: the question window. The answer is
 /// the exit code.
 pub fn run_window() -> i32 {
     let mut args = std::env::args_os()
@@ -202,7 +202,7 @@ pub fn run_window() -> i32 {
     });
 
     let app = gtk::Application::builder()
-        .application_id("dev.local.airdrop-lan.prompt")
+        .application_id("io.github.auren-coffee.voltless.prompt")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let answer = Rc::new(Cell::new(1));
@@ -210,7 +210,7 @@ pub fn run_window() -> i32 {
         let answer = answer.clone();
         app.connect_activate(move |app| build_window(app, &name, &size, answer.clone()));
     }
-    app.run_with_args(&["airdrop-lan"]);
+    app.run_with_args(&["voltless"]);
     answer.get()
 }
 

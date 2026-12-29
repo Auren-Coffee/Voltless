@@ -5,6 +5,6 @@ Comment=Keeps Voltless connected to the phone: file transfer and clipboard sync,
 # Copy to ~/.config/autostart/ and change the path to wherever the binary is installed.
 # --background runs the GTK-free daemon (a few MB). Opening the app stops it and shows the
 # window; closing the window starts it again. MALLOC_ARENA_MAX=2 trims allocator overhead.
-Exec=env MALLOC_ARENA_MAX=2 airdrop-lan --background
+Exec=env MALLOC_ARENA_MAX=2 voltless --background
 Terminal=false
 X-GNOME-Autostart-enabled=true

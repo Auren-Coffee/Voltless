@@ -1,4 +1,4 @@
-//! The background mode (`airdrop-lan --background`): the same Bluetooth, Wi-Fi
+//! The background mode (`voltless --background`): the same Bluetooth, Wi-Fi
 //! and clipboard backend as the window, but with **no GTK at all**. GTK, its
 //! renderer, fonts, icon theme and the widget tree are what make the windowed
 //! app ~150 MB; this process is only the backend plus a few child processes.
@@ -52,7 +52,7 @@ pub fn run() -> i32 {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("airdrop-lan: failed to start runtime: {e}");
+            eprintln!("voltless: failed to start runtime: {e}");
             return 1;
         }
     };
@@ -87,10 +87,10 @@ async fn run_async() {
 async fn drain_ui(mut rx: mpsc::UnboundedReceiver<UiEvent>) {
     while let Some(event) = rx.recv().await {
         match event {
-            UiEvent::DeviceStatus(s) | UiEvent::Status(s) => eprintln!("airdrop-lan: {s}"),
+            UiEvent::DeviceStatus(s) | UiEvent::Status(s) => eprintln!("voltless: {s}"),
             UiEvent::Progress(_) => {}
             UiEvent::TransferFinished { ok, message } => {
-                eprintln!("airdrop-lan: {message}");
+                eprintln!("voltless: {message}");
                 if ok {
                     notify("Voltless", &message).await;
                 }
@@ -492,7 +492,7 @@ impl Bridge {
             Err(message) => {
                 // Polling would repeat the same complaint every few seconds.
                 if message != self.last_error {
-                    eprintln!("airdrop-lan: {message}");
+                    eprintln!("voltless: {message}");
                     self.last_error = message;
                 }
             }
@@ -514,12 +514,9 @@ impl Bridge {
         self.last_hash = Some(payload.sha256.clone());
         self.ignore_until = Some(Instant::now() + ECHO_WINDOW);
         if store(self.tool, &mime, &payload.data).await {
-            eprintln!(
-                "airdrop-lan: received {} from the phone",
-                payload.describe()
-            );
+            eprintln!("voltless: received {} from the phone", payload.describe());
         } else {
-            eprintln!("airdrop-lan: could not write the received clip to the clipboard");
+            eprintln!("voltless: could not write the received clip to the clipboard");
         }
         // Our own write must not count as "changed" afterwards either.
         self.ignore_until = Some(Instant::now() + ECHO_WINDOW);
@@ -534,7 +531,7 @@ async fn bridge(
 ) {
     let Some((tool, push)) = pick_backend().await else {
         eprintln!(
-            "airdrop-lan: no clipboard tool found (install wl-clipboard or xclip); \
+            "voltless: no clipboard tool found (install wl-clipboard or xclip); \
              clipboard sync is off in background mode, file transfer still works"
         );
         // Keep draining so the backend never blocks on a full queue.
@@ -569,8 +566,8 @@ async fn bridge(
             evt = evt_rx.recv() => match evt {
                 None => break,
                 Some(ClipEvent::Received(payload)) => st.apply_remote(payload).await,
-                Some(ClipEvent::Info(text)) => eprintln!("airdrop-lan: {text}"),
-                Some(ClipEvent::Error(text)) => eprintln!("airdrop-lan: {text}"),
+                Some(ClipEvent::Info(text)) => eprintln!("voltless: {text}"),
+                Some(ClipEvent::Error(text)) => eprintln!("voltless: {text}"),
                 Some(ClipEvent::Link(_)) => {}
             },
             Some(()) = watch_rx.recv(), if push => {

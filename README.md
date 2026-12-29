@@ -273,7 +273,7 @@ cd "$BUILD_DIR/Voltless"
 cargo build --release
 
 install -d "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
-install -m 0755 target/release/airdrop-lan "$APP"
+install -m 0755 target/release/voltless "$APP"
 install -m 0644 assets/voltless.svg "$ICON_DIR/$APP_NAME.svg"
 
 cat > "$APP_DIR/$APP_NAME.desktop" <<EOF
@@ -287,6 +287,7 @@ TryExec="$APP"
 Icon=$APP_NAME
 Terminal=false
 StartupNotify=true
+StartupWMClass=io.github.auren-coffee.voltless
 Categories=Utility;Network;FileTransfer;
 EOF
 
@@ -323,7 +324,7 @@ cargo build --release
 
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 
-install -Dm755 target/release/airdrop-lan "$HOME/.local/bin/voltless"
+install -Dm755 target/release/voltless "$HOME/.local/bin/voltless"
 install -Dm644 assets/voltless.svg \
     "$DATA_DIR/icons/hicolor/scalable/apps/voltless.svg"
 
@@ -339,6 +340,7 @@ TryExec="$HOME/.local/bin/voltless"
 Icon=voltless
 Terminal=false
 StartupNotify=true
+StartupWMClass=io.github.auren-coffee.voltless
 Categories=Utility;Network;FileTransfer;
 EOF
 
@@ -351,28 +353,29 @@ fi
 
 ```bash
 cargo build --release
-./target/release/airdrop-lan
+./target/release/voltless
 ```
 
-The source binary is named `airdrop-lan` by the current build configuration. The install
-commands above rename it to `voltless` when copying it into the user's executable directory.
+The source binary is named `voltless` by the build configuration.
 
 ### Prebuilt release
 
 The GitHub Actions workflow builds the optimized Linux binary and uploads
-`voltless-linux-x86_64.tar.gz` with a SHA-256 checksum as a workflow artifact. For tags matching
-`v*`, it also attaches both files to a GitHub Release. The packaged binary is dynamically linked
-and expects GTK, GLib, BlueZ and D-Bus on the host.
+`voltless-linux-x86_64.zip` with a SHA-256 checksum as a workflow artifact. The ZIP contains
+the `voltless` executable, `installer.sh`, and the SVG application icon. Run
+`./installer.sh` after extracting it to install the app and create a desktop entry. For tags
+matching `v*`, both files are attached to a GitHub Release. The packaged binary is dynamically
+linked and expects GTK, GLib, BlueZ and D-Bus on the host.
 
 > **Note:** this code base is under active development. Expect rough edges and report build
 > errors as issues.
 
 ### Android
 
-Push the `Voltless-android-app` folder as a repository root; `.github/workflows/build-apk.yml`
-builds `app-release.apk` and uploads it as the `Voltless-release-apk` artifact. Kotlin,
-Jetpack Compose (Material 3), `minSdk 29`, `targetSdk 35`, with Shizuku as the only
-notable third-party dependency.
+The Android companion sources live on the `master` branch. The release workflow builds the
+Android release APK from that branch and publishes it directly as `voltless.apk` alongside the
+Linux ZIP. Android-only builds also upload `voltless.apk` as the `Voltless-release-apk` artifact.
+The app uses Kotlin, Jetpack Compose (Material 3), `minSdk 29`, and `targetSdk 35`.
 
 ---
 
