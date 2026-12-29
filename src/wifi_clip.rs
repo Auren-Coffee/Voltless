@@ -168,7 +168,11 @@ impl FrameWriter {
 }
 
 /// Opens an encrypted Wi-Fi clipboard connection to `host:port`.
-pub async fn connect(host: &str, port: u16, pair_key: &[u8; 32]) -> Result<(FrameReader, FrameWriter)> {
+pub async fn connect(
+    host: &str,
+    port: u16,
+    pair_key: &[u8; 32],
+) -> Result<(FrameReader, FrameWriter)> {
     let addr = format!("{host}:{port}");
     let mut sock = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr))
         .await

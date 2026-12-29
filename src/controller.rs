@@ -1,6 +1,8 @@
 use crate::bluetooth::BtControl;
 use crate::identity::{self, SelfIdentity};
-use crate::protocol::{ControlMsg, Endpoint, BT_CHUNK_BYTES, BT_DIRECT_MAX_BYTES, REJECT_HOTSPOT_REQUIRED};
+use crate::protocol::{
+    ControlMsg, Endpoint, BT_CHUNK_BYTES, BT_DIRECT_MAX_BYTES, REJECT_HOTSPOT_REQUIRED,
+};
 use crate::wifi_control::{self, WifiListener};
 use crate::{discovery, keyring, settings, transfer, wifi};
 use anyhow::{anyhow, Context, Result};
@@ -1206,7 +1208,12 @@ impl ControlChannel {
             Ok::<(), std::io::Error>(())
         })
         .await
-        .map_err(|_| anyhow!("{} control channel closed: write timed out", self.transport.label()))??;
+        .map_err(|_| {
+            anyhow!(
+                "{} control channel closed: write timed out",
+                self.transport.label()
+            )
+        })??;
         Ok(())
     }
 
@@ -1849,9 +1856,8 @@ async fn send_session(
             port: TRANSFER_PORT,
         });
 
-    let use_bt_inline = ctrl.transport == Transport::Bluetooth
-        && size <= BT_DIRECT_MAX_BYTES
-        && hint.is_none();
+    let use_bt_inline =
+        ctrl.transport == Transport::Bluetooth && size <= BT_DIRECT_MAX_BYTES && hint.is_none();
 
     let offer = ControlMsg::SendOffer {
         session_id: session_id.to_string(),
@@ -1893,13 +1899,18 @@ async fn send_session(
             loop {
                 match ctrl.recv_session(session_id).await? {
                     ControlMsg::Done { ok, message, .. } => {
-                        return if ok { Ok(()) } else { Err(anyhow!("phone reported: {message}")) };
+                        return if ok {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("phone reported: {message}"))
+                        };
                     }
                     ControlMsg::Cancel { .. } => return Err(cancelled()),
                     _ => {}
                 }
             }
-        }).await;
+        })
+        .await;
         return match done_wait {
             Ok(r) => r,
             Err(_) => Ok(()),
@@ -1973,21 +1984,50 @@ async fn handle_receive_request(
         let dest_dir = settings::save_dir();
         tokio::fs::create_dir_all(&dest_dir).await?;
         let dest = unique_destination(&dest_dir, &safe_name).await;
-        ctrl.send(&ControlMsg::Accept { session_id: session_id.clone() }).await?;
-        let _ = ui_tx.send(UiEvent::Status(format!("Receiving {safe_name} over Bluetooth...")));
+        ctrl.send(&ControlMsg::Accept {
+            session_id: session_id.clone(),
+        })
+        .await?;
+        let _ = ui_tx.send(UiEvent::Status(format!(
+            "Receiving {safe_name} over Bluetooth..."
+        )));
         let ptx = forward_progress(ui_tx);
-        let result = receive_file_bt_inline(ctrl, &session_id, size, &sha256, &dest, &ptx, &mut cancel_rx).await;
+        let result = receive_file_bt_inline(
+            ctrl,
+            &session_id,
+            size,
+            &sha256,
+            &dest,
+            &ptx,
+            &mut cancel_rx,
+        )
+        .await;
         match &result {
             Ok(()) => {
-                ctrl.send(&ControlMsg::Done { session_id, ok: true, message: "ok".into() }).await.ok();
-                let _ = ui_tx.send(UiEvent::TransferFinished { ok: true, message: format!("Received {safe_name} (Bluetooth)") });
+                ctrl.send(&ControlMsg::Done {
+                    session_id,
+                    ok: true,
+                    message: "ok".into(),
+                })
+                .await
+                .ok();
+                let _ = ui_tx.send(UiEvent::TransferFinished {
+                    ok: true,
+                    message: format!("Received {safe_name} (Bluetooth)"),
+                });
             }
             Err(e) if is_cancelled(e) => {
                 ctrl.send(&ControlMsg::Cancel { session_id }).await.ok();
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&dest).await;
-                ctrl.send(&ControlMsg::Done { session_id, ok: false, message: e.to_string() }).await.ok();
+                ctrl.send(&ControlMsg::Done {
+                    session_id,
+                    ok: false,
+                    message: e.to_string(),
+                })
+                .await
+                .ok();
             }
         }
         return result;
@@ -2110,8 +2150,7 @@ async fn receive_session(
         tokio::time::sleep(Duration::from_millis(500)).await;
         bound = TcpListener::bind((my_ip, TRANSFER_PORT)).await;
     }
-    let listener = bound
-        .with_context(|| format!("failed to listen on {my_ip}:{TRANSFER_PORT}"))?;
+    let listener = bound.with_context(|| format!("failed to listen on {my_ip}:{TRANSFER_PORT}"))?;
 
     let ready = ControlMsg::ReceiveReady {
         session_id: incoming.session_id.clone(),
@@ -2214,7 +2253,9 @@ async fn receive_file_bt_inline(
         match msg {
             ControlMsg::BtFileChunk { seq, data, .. } => {
                 if seq != next_seq {
-                    return Err(anyhow!("Bluetooth chunk out of order (expected {next_seq}, got {seq})"));
+                    return Err(anyhow!(
+                        "Bluetooth chunk out of order (expected {next_seq}, got {seq})"
+                    ));
                 }
                 let bytes = crate::clipboard::b64_decode(&data)
                     .ok_or_else(|| anyhow!("corrupt base64 chunk in Bluetooth transfer"))?;
@@ -2230,7 +2271,9 @@ async fn receive_file_bt_inline(
                 }
             }
             ControlMsg::Cancel { .. } => return Err(cancelled()),
-            ControlMsg::Done { ok: false, message, .. } => {
+            ControlMsg::Done {
+                ok: false, message, ..
+            } => {
                 return Err(anyhow!("phone reported: {message}"));
             }
             _ => {}

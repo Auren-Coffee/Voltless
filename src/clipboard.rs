@@ -644,7 +644,10 @@ enum HubMsg {
     /// `Ok(None)`: connect_profile succeeded, the stream comes via the profile
     /// handle. `Ok(Some)`: a direct RFCOMM stream.
     DialDone(Result<Option<RfcommStream>, String>),
-    WifiKeyReceived { key: [u8; 32], port: u16 },
+    WifiKeyReceived {
+        key: [u8; 32],
+        port: u16,
+    },
     WifiLinkDone,
 }
 
@@ -1273,7 +1276,11 @@ mod tests {
 fn known_phone_ip() -> Option<String> {
     let ep = crate::identity::only_known_device()?.last_endpoint?;
     let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(&ep).trim();
-    if host.is_empty() { None } else { Some(host.to_string()) }
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx: LinkCtx) {
@@ -1285,7 +1292,9 @@ async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx
         name: local_name(),
         version: PROTOCOL_VERSION,
     };
-    let Ok(line) = serde_json::to_string(&hello) else { return };
+    let Ok(line) = serde_json::to_string(&hello) else {
+        return;
+    };
     if wr.write_line(&line).await.is_err() {
         return;
     }

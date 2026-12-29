@@ -44,8 +44,8 @@ impl WifiListener {
             tokio::time::sleep(Duration::from_secs(1)).await;
             bound = TcpListener::bind(("0.0.0.0", CONTROL_PORT)).await;
         }
-        let listener = bound
-            .with_context(|| format!("failed to listen on 0.0.0.0:{CONTROL_PORT}"))?;
+        let listener =
+            bound.with_context(|| format!("failed to listen on 0.0.0.0:{CONTROL_PORT}"))?;
         Ok(Self { listener })
     }
 
