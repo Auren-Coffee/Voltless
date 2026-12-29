@@ -52,6 +52,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class ClipStatus(val text: String, val error: Boolean)
 
+@SuppressLint("MissingPermission")
+private fun bluetoothDeviceName(device: BluetoothDevice): String =
+    runCatching { device.name }.getOrNull() ?: "laptop"
+
 /**
  * Clipboard sync over an encrypted Wi-Fi link ([WifiClip]) when the laptop has one open, otherwise over its own
  * Bluetooth RFCOMM service (see [ClipWire.SERVICE_UUID]). Independent of the file-transfer control channel. Mirrors `src/clipboard.rs` on the laptop.
@@ -116,7 +120,7 @@ class ClipManager(
     ) {
         constructor(socket: BluetoothSocket, device: BluetoothDevice) : this(
             socket.inputStream, socket.outputStream, { socket.close() }, device.address,
-            runCatching { device.name }.getOrNull() ?: "laptop",
+            bluetoothDeviceName(device),
         )
         val wifi get() = address == null
         val out = Channel<OutItem>(Channel.UNLIMITED)
