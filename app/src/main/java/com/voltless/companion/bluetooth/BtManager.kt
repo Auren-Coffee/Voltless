@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
 
@@ -68,8 +69,10 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             override fun onReceive(c: Context, i: Intent) {
                 when (i.action) {
                     BluetoothAdapter.ACTION_STATE_CHANGED -> {
-                        enabled.value = adapter?.isEnabled == true
-                        if (!enabled.value) aclConnected.value = false
+                        val isOn = adapter?.isEnabled == true
+                        enabled.value = isOn
+                        if (!isOn) aclConnected.value = false
+                        else if (prefs.listening.value && hasPermission()) startListening()
                     }
                     BluetoothDevice.ACTION_ACL_CONNECTED, BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                         val dev = if (Build.VERSION.SDK_INT >= 33)
@@ -147,6 +150,8 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
                     Log.w("Voltless", "secure listen failed: ${e.message}; trying insecure")
                     try { adapter!!.listenUsingInsecureRfcommWithServiceRecord("Voltless", uuid) }
                     catch (e2: IOException) { Log.w("Voltless", "listen failed: ${e2.message}"); delay(2000); continue }
+                } catch (e: SecurityException) {
+                    Log.w("Voltless", "listen not permitted: ${e.message}"); delay(3000); continue
                 }
                 server = ss
                 listening.value = true
@@ -214,12 +219,21 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
         if (!isEnabled) throw UserError("Bluetooth is turned off.")
         if (device.bondState != BluetoothDevice.BOND_BONDED) throw UserError("The laptop is no longer paired. Pair it again in Bluetooth settings.")
         var last: String? = null
-        repeat(3) { attempt ->
+        repeat(CONNECT_ATTEMPTS) { attempt ->
             runCatching { adapter?.cancelDiscovery() }
-            val sock = if (attempt == 1) device.createInsecureRfcommSocketToServiceRecord(uuid)
-                       else device.createRfcommSocketToServiceRecord(uuid)
+            // Alternate secure / insecure: some stacks refuse one of the two after a reconnect.
+            val sock = try {
+                if (attempt % 2 == 1) device.createInsecureRfcommSocketToServiceRecord(uuid)
+                else device.createRfcommSocketToServiceRecord(uuid)
+            } catch (e: IOException) {
+                last = e.message
+                delay(1500L)
+                return@repeat
+            }
             try {
-                ioCancellable(onCancel = { sock.close() }) { sock.connect() }
+                // connect() has no timeout of its own and can hang for a very long time on a sleeping peer.
+                withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ioCancellable(onCancel = { sock.close() }) { sock.connect() } }
+                    ?: throw IOException("connect timed out")
                 aclConnected.value = true
                 val ch = ControlChannel.forBluetooth(sock, device, scope)
                 try {
@@ -235,8 +249,8 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             } catch (e: IOException) {
                 last = e.message
                 runCatching { sock.close() }
-                // Growing pause (1.5 s, then 3 s) instead of hammering a stack that has just refused us.
-                if (attempt < 2) delay(1500L * (attempt + 1))
+                // Growing pause instead of hammering a stack that has just refused us.
+                if (attempt < CONNECT_ATTEMPTS - 1) delay(1500L * (attempt + 1))
             }
         }
         throw UserError("Could not reach ${device.name ?: "the laptop"} over Bluetooth (${last ?: "no response"}). Make sure Voltless is running on the laptop.")
@@ -266,6 +280,8 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
 
     private companion object {
         /** Quiet time after every outgoing RFCOMM dial before the next one may start. */
-        const val DIAL_SETTLE_MS = 400L
+        const val DIAL_SETTLE_MS = 600L
+        const val CONNECT_ATTEMPTS = 4
+        const val CONNECT_TIMEOUT_MS = 15_000L
     }
 }

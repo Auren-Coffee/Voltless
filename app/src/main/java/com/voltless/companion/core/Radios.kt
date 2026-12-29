@@ -19,7 +19,9 @@ object Radios {
         if (adapter.isEnabled) return true
         runCatching { adapter.enable() }
         if (!waitFor(waitMs / 2) { adapter.isEnabled } && ShizukuBridge.isReady()) {
-            ShizukuBridge.call(ctx) { it.exec("svc bluetooth enable") }
+            val result = ShizukuBridge.call(ctx) { it.setBluetooth(true) }
+            // An older server that is still running does not know setBluetooth and answers nothing.
+            if (!result.startsWith("OK")) ShizukuBridge.call(ctx) { it.exec("svc bluetooth enable") }
         }
         return waitFor(waitMs) { adapter.isEnabled }
     }

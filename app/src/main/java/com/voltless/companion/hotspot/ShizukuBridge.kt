@@ -2,6 +2,8 @@ package com.voltless.companion.hotspot
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.os.DeadObjectException
+import android.util.Log
 import com.voltless.priv.IPrivService
 import com.voltless.priv.PrivHost
 import com.voltless.priv.starter.PrivMethod
@@ -12,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class ShizukuStatus { NOT_RUNNING, NEEDS_PERMISSION, READY }
 
@@ -35,7 +38,16 @@ object ShizukuBridge {
     fun init(context: Context) {
         appContext = context.applicationContext
         scope.launch {
-            PrivHost.state.collect { refresh() }
+            PrivHost.state.collect { state ->
+                refresh()
+                if (state == PrivHost.State.CONNECTED) {
+                    // Every time a server attaches: re-apply what background sharing needs (OEM cleaners undo it).
+                    scope.launch {
+                        val result = call(appContext) { it.ensureBackgroundPrivileges() }
+                        Log.i("Voltless", "background privileges: $result")
+                    }
+                }
+            }
         }
         refresh()
     }
@@ -68,11 +80,16 @@ object ShizukuBridge {
     fun isReady(): Boolean { refresh(); return status.value == ShizukuStatus.READY }
 
     /** Runs [block] against the privileged server. Returns "FAILED: ..." strings instead of throwing. */
-    suspend fun call(ctx: Context, block: (IPrivService) -> String): String {
+    suspend fun call(ctx: Context, block: (IPrivService) -> String): String = withContext(Dispatchers.IO) {
         val service = PrivHost.service
-            ?: return "FAILED: the privileged server is not running. Open Voltless and run Setup privilege."
-        return try {
+            ?: return@withContext "FAILED: the privileged server is not running. Open Voltless and run Setup privilege."
+        try {
             block(service)
+        } catch (e: DeadObjectException) {
+            PrivHost.clear()
+            // Root can be restarted without the user; wireless debugging needs them.
+            if (PrivStarter.lastMethod(appContext) == PrivMethod.ROOT) requestPermission()
+            "FAILED: the privileged server stopped. Run Setup privilege again if it does not come back."
         } catch (e: Exception) {
             "FAILED: privileged call failed: ${e.message ?: e.javaClass.simpleName}"
         }

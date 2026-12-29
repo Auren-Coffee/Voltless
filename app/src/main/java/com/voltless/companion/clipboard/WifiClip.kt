@@ -21,8 +21,8 @@ import javax.crypto.spec.SecretKeySpec
  */
 object WifiClip {
     const val PORT = 51119
-    /** The laptop sends an empty line every 15 s; silence for this long means the link is dead. */
-    const val SILENCE_TIMEOUT_MS = 45_000
+    /** The laptop sends an empty line every 20 s; silence for this long means the link is dead. */
+    const val SILENCE_TIMEOUT_MS = 65_000
     private val MAGIC = "VCW1".toByteArray()
 
     class Streams(val input: InputStream, val output: OutputStream)

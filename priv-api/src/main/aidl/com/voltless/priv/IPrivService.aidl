@@ -77,4 +77,16 @@ interface IPrivService {
      * exists for symmetry/testing; the app writes directly via ClipboardManager instead. Returns
      * "OK" or "FAILED: ...". */
     String setClipboardText(String text);
+
+    // ---- Fail-safe radio and background controls (first-party only) --------------------------
+    // Append new methods below this line only: transaction codes follow declaration order.
+
+    /** Turns Bluetooth on/off through every known route. "OK: ..." or "FAILED: ...". */
+    String setBluetooth(boolean enabled);
+
+    /** Turns Wi-Fi on/off through every known route. "OK: ..." or "FAILED: ...". */
+    String setWifi(boolean enabled);
+
+    /** Grants Voltless itself what background sharing needs. "OK: ..." or "FAILED: ...". */
+    String ensureBackgroundPrivileges();
 }

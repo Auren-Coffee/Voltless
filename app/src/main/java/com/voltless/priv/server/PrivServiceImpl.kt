@@ -28,7 +28,21 @@ import com.voltless.priv.PrivPolicy
  * the narrow command/service allow-lists so a compromised or buggy app-process wrapper still
  * cannot run arbitrary commands or reach arbitrary system services.
  */
-class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
+class PrivServiceImpl(
+    private val runningAsUid: Int,
+    applicationId: String,
+) : IPrivService.Stub() {
+
+    private val ops = ServerOps(applicationId, runningAsUid, ::shellContext) { runCommand(*it) }
+
+    override fun setBluetooth(enabled: Boolean): String =
+        runCatching { ops.setBluetooth(enabled) }.getOrElse { "FAILED: ${controlError(it)}" }
+
+    override fun setWifi(enabled: Boolean): String =
+        runCatching { ops.setWifi(enabled) }.getOrElse { "FAILED: ${controlError(it)}" }
+
+    override fun ensureBackgroundPrivileges(): String =
+        runCatching { ops.ensureBackgroundPrivileges() }.getOrElse { "FAILED: ${controlError(it)}" }
 
     private val lastErrors = ThreadLocal<String?>()
 
@@ -104,33 +118,63 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
         }
     }
 
-    /** Reads the SoftAP configuration the system will use, so SSID/passphrase are never hard-coded. */
+    /**
+     * Reads the SoftAP configuration the system will use, so SSID/passphrase are never hard-coded. Routes, in order:
+     * the Wi-Fi binder, the framework WifiManager, then (root only) the Wi-Fi module's own config store on disk.
+     */
     override fun getHotspotConfig(): String {
-        return try {
-            val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
-            var cfg: Any? = null
-            var failure: Throwable? = null
+        val failures = mutableListOf<String>()
+        val readers = listOf<Pair<String, () -> Any>>(
+            "IWifiManager" to { getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub") },
+            "WifiManager" to { shellContext().getSystemService(Context.WIFI_SERVICE)!! },
+        )
+        for ((source, target) in readers) {
             for (name in arrayOf("getSoftApConfiguration", "getWifiApConfiguration")) {
-                val m = wifi.javaClass.methods.firstOrNull { it.name == name && it.parameterTypes.isEmpty() } ?: continue
                 try {
+                    val owner = target()
+                    val m = owner.javaClass.methods.firstOrNull { it.name == name && it.parameterTypes.isEmpty() } ?: continue
                     m.isAccessible = true
-                    cfg = m.invoke(wifi)
-                    if (cfg != null) break
-                } catch (t: Throwable) { failure = t }
+                    val config = m.invoke(owner) ?: continue
+                    softApJson(config)?.let { return it }
+                    failures += "$source.$name: no SSID"
+                } catch (t: Throwable) {
+                    failures += "$source.$name: ${controlError(t)}"
+                }
             }
-            val config: Any = cfg
-                ?: return "FAILED: no readable SoftAP configuration" + (failure?.let { " (${controlError(it)})" } ?: "")
-            fun str(method: String, field: String): String? =
-                runCatching { config.javaClass.getMethod(method).invoke(config) as? String }.getOrNull()
-                    ?: runCatching { config.javaClass.getField(field).get(config) as? String }.getOrNull()
-            val ssid = str("getSsid", "SSID")?.trim('"')
-            val pass = str("getPassphrase", "preSharedKey")?.trim('"') ?: ""
-            val sec = runCatching { config.javaClass.getMethod("getSecurityType").invoke(config) as Int }.getOrNull() ?: -1
-            if (ssid.isNullOrBlank()) return "FAILED: SoftAP configuration has no SSID"
-            org.json.JSONObject().put("ssid", ssid).put("password", pass).put("security", sec).toString()
-        } catch (error: Throwable) {
-            "FAILED: ${controlError(error)}"
         }
+        if (runningAsUid == 0) softApJsonFromDisk()?.let { return it }
+        return "FAILED: no readable SoftAP configuration (${failures.joinToString("; ").take(600)})"
+    }
+
+    private fun softApJson(config: Any): String? {
+        fun str(method: String, field: String): String? =
+            runCatching { config.javaClass.getMethod(method).invoke(config) as? String }.getOrNull()
+                ?: runCatching { config.javaClass.getField(field).get(config) as? String }.getOrNull()
+        val ssid = (str("getSsid", "SSID")
+            ?: runCatching { config.javaClass.getMethod("getWifiSsid").invoke(config)?.toString() }.getOrNull())
+            ?.trim('"')
+        if (ssid.isNullOrBlank()) return null
+        val pass = str("getPassphrase", "preSharedKey")?.trim('"') ?: ""
+        val sec = runCatching { config.javaClass.getMethod("getSecurityType").invoke(config) as Int }.getOrNull() ?: -1
+        return org.json.JSONObject().put("ssid", ssid).put("password", pass).put("security", sec).toString()
+    }
+
+    private fun softApJsonFromDisk(): String? {
+        for (path in arrayOf(
+            "/data/misc/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml",
+            "/data/misc/wifi/WifiConfigStoreSoftAp.xml",
+        )) {
+            val xml = runCatching { java.io.File(path).readText() }.getOrNull() ?: continue
+            fun value(name: String): String? =
+                Regex("<string name=\"$name\">(.*?)</string>").find(xml)?.groupValues?.get(1)
+                    ?.replace("&quot;", "\"")?.replace("&apos;", "'")
+                    ?.replace("&lt;", "<")?.replace("&gt;", ">")?.replace("&amp;", "&")
+                    ?.trim('"')
+            val ssid = value("WifiSsid") ?: value("SSID") ?: continue
+            return org.json.JSONObject().put("ssid", ssid).put("password", value("Passphrase") ?: "")
+                .put("security", -1).toString()
+        }
+        return null
     }
 
     /**
@@ -160,7 +204,7 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
                     finished.countDown()
                 }
             }
-            if (!finished.await(50, TimeUnit.SECONDS)) {
+            if (!finished.await(110, TimeUnit.SECONDS)) {
                 return "FAILED: Hotspot control timed out; final state was not verified."
             }
             return result[0] ?: "FAILED: Hotspot control returned no result."
@@ -172,79 +216,66 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
         }
     }
 
+    /**
+     * Tries each route until the Wi-Fi service itself reports the requested AP state. A route that throws is skipped
+     * at once; one that is accepted gets a few seconds to take effect before the next is tried.
+     */
     private fun controlHotspot(enabled: Boolean): String {
+        val target = if (enabled) 1 else 0
+        val word = if (enabled) "enabled" else "disabled"
+        if (readHotspotState() == target) return "OK: Hotspot already $word."
         val attempts = mutableListOf<String>()
-        val targetState = if (enabled) 1 else 0
         var callbackError: Int? = null
 
-        // First attempt: direct tethering connector Binder API. It exposes the
-        // same privileged start/stop operation used by the working reference.
-        try {
-            callbackError = requestHotspotConnector(enabled)
-            attempts += "tethering connector requested"
-        } catch (error: Throwable) {
-            attempts += "tethering connector: ${controlError(error)}"
-        }
-
+        val routes = mutableListOf<Pair<String, () -> Unit>>()
         if (enabled) {
-            // Start uses TetheringManager's callback API; stop is deliberately
-            // retried through all lower-level paths until AP_STATE_DISABLED.
-            if (waitForHotspotState(targetState, 12_000L)) {
-                return "OK: Hotspot ${if (enabled) "enabled" else "disabled"} — state verified."
-            }
-            try {
-                requestHotspotManager(enabled)
-                attempts += "TetheringManager requested"
-            } catch (error: Throwable) {
-                attempts += "TetheringManager: ${controlError(error)}"
-            }
+            routes += "tethering connector (no entitlement UI)" to { callbackError = requestHotspotConnector(true, true) }
+            routes += "tethering connector" to { callbackError = requestHotspotConnector(true, false) }
+            routes += "TetheringManager (no entitlement UI)" to { requestHotspotManager(true, true) }
+            routes += "TetheringManager" to { requestHotspotManager(true, false) }
+            routes += "IConnectivityManager" to { requestLegacyTethering(true) }
+            routes += "IWifiManager soft AP" to { requestWifiSoftAp() }
+            routes += "cmd wifi start-softap" to { requestShellSoftAp() }
         } else {
-            // stopTethering on TetheringManager is independent of the connector
-            // call and is worth attempting even if the connector accepted stop.
-            try {
-                requestHotspotManager(false)
-                attempts += "TetheringManager stop requested"
-            } catch (error: Throwable) {
-                attempts += "TetheringManager: ${controlError(error)}"
-            }
-            if (waitForHotspotState(0, 4_000L)) {
-                return "OK: Hotspot disabled — state verified."
-            }
-
-            try {
+            routes += "tethering connector" to { callbackError = requestHotspotConnector(false, false) }
+            routes += "TetheringManager" to { requestHotspotManager(false, false) }
+            routes += "IConnectivityManager" to { requestLegacyTethering(false) }
+            routes += "IWifiManager.stopSoftAp" to {
                 val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
-                val method = wifi.javaClass.getMethod("stopSoftAp")
-                method.isAccessible = true
-                val returned = method.invoke(wifi)
-                if (returned == false) throw IllegalStateException("stopSoftAp rejected the request")
-                attempts += "IWifiManager.stopSoftAp requested"
-            } catch (error: Throwable) {
-                attempts += "IWifiManager.stopSoftAp: ${controlError(error)}"
+                check(wifi.javaClass.getMethod("stopSoftAp").invoke(wifi) != false) { "rejected" }
             }
-            if (waitForHotspotState(0, 4_000L)) {
-                return "OK: Hotspot disabled — state verified."
+            routes += "WifiManager.stopSoftAp" to {
+                val wifi = shellContext().getSystemService(Context.WIFI_SERVICE)!!
+                check(wifi.javaClass.getMethod("stopSoftAp").invoke(wifi) != false) { "rejected" }
             }
-
-            try {
+            routes += "cmd wifi stop-softap" to {
                 val output = runCommand("/system/bin/cmd", "wifi", "stop-softap")
-                if (output.contains("unknown command", ignoreCase = true) ||
-                    output.contains("failed", ignoreCase = true) ||
-                    output.contains("error", ignoreCase = true)
-                ) {
-                    throw IllegalStateException(output.ifBlank { "shell command rejected" })
-                }
-                attempts += "cmd wifi stop-softap requested"
-            } catch (error: Throwable) {
-                attempts += "cmd wifi stop-softap: ${controlError(error)}"
+                check(!output.contains("unknown command", ignoreCase = true)) { "unknown command" }
             }
         }
 
-        if (waitForHotspotState(targetState, 8_000L)) {
-            return "OK: Hotspot ${if (enabled) "enabled" else "disabled"} — state verified."
+        // Keep the whole chain short enough that the waiting laptop does not give up first.
+        val deadline = android.os.SystemClock.elapsedRealtime() + 45_000L
+        for ((name, request) in routes) {
+            if (android.os.SystemClock.elapsedRealtime() > deadline) {
+                attempts += "time budget used up before $name"
+                break
+            }
+            try {
+                request()
+                attempts += "$name requested"
+            } catch (error: Throwable) {
+                attempts += "$name: ${controlError(error)}"
+                continue
+            }
+            if (waitForHotspotState(target, if (enabled) 8_000L else 4_000L)) {
+                return "OK: Hotspot $word via $name, state verified."
+            }
         }
 
-        val state = readHotspotState()
-        val stateText = when (state) {
+        if (waitForHotspotState(target, 6_000L)) return "OK: Hotspot $word, state verified."
+
+        val stateText = when (readHotspotState()) {
             0 -> "OFF"
             1 -> "ON"
             else -> "unknown"
@@ -253,7 +284,50 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
         return "FAILED: Hotspot did not reach ${if (enabled) "ON" else "OFF"}; current state=$stateText.$codeText Attempts: ${attempts.joinToString("; ")}"
     }
 
-    private fun requestHotspotConnector(enabled: Boolean): Int? {
+    /** Android 10 has no tethering module; tethering lives in ConnectivityService there. */
+    private fun requestLegacyTethering(enabled: Boolean) {
+        val connectivity = getSystemService("connectivity", "android.net.IConnectivityManager\$Stub")
+        with(com.voltless.priv.shizuku.Sys) {
+            if (enabled) {
+                connectivity.rcall("startTethering", 0, android.os.ResultReceiver(null), false, "com.android.shell")
+            } else {
+                connectivity.rcall("stopTethering", 0, "com.android.shell")
+            }
+        }
+    }
+
+    private fun requestWifiSoftAp() {
+        val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
+        var last: Throwable = NoSuchMethodException("no soft AP start method")
+        for (method in arrayOf("startTetheredHotspot", "startSoftAp")) {
+            // A null configuration means "use the one saved on the phone".
+            for (args in arrayOf(arrayOf<Any?>(null, "com.android.shell"), arrayOf<Any?>(null))) {
+                try {
+                    val accepted = with(com.voltless.priv.shizuku.Sys) { wifi.rcall(method, *args) }
+                    check(accepted != false) { "rejected" }
+                    return
+                } catch (t: Throwable) {
+                    last = t
+                }
+            }
+        }
+        throw last
+    }
+
+    /** Last resort: restart the saved network through the shell command, using its real name and passphrase. */
+    private fun requestShellSoftAp() {
+        val raw = getHotspotConfig()
+        check(!raw.startsWith("FAILED")) { "saved hotspot configuration unreadable" }
+        val config = org.json.JSONObject(raw)
+        val ssid = config.getString("ssid")
+        val pass = config.optString("password", "")
+        val command = if (pass.isEmpty()) arrayOf("/system/bin/cmd", "wifi", "start-softap", ssid, "open")
+        else arrayOf("/system/bin/cmd", "wifi", "start-softap", ssid, "wpa2", pass)
+        val output = runCommand(*command)
+        check(!output.contains("unknown command", ignoreCase = true)) { "unknown command" }
+    }
+
+    private fun requestHotspotConnector(enabled: Boolean, skipEntitlement: Boolean): Int? {
         val tethering = getSystemService("tethering", "android.net.ITetheringConnector\$Stub")
         val listenerClass = Class.forName("android.net.IIntResultListener")
         val result = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
@@ -276,7 +350,7 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
             .getMethod("asInterface", android.os.IBinder::class.java)
             .invoke(null, listener)
 
-        val request = if (enabled) buildHotspotRequestParcel() else null
+        val request = if (enabled) buildHotspotRequestParcel(skipEntitlement) else null
         val methodName = if (enabled) "startTethering" else "stopTethering"
         val requestType = if (enabled) Class.forName("android.net.TetheringRequestParcel")
             else Int::class.javaPrimitiveType!!
@@ -299,14 +373,24 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
         return result.get().takeIf { it != Int.MIN_VALUE }
     }
 
-    private fun buildHotspotRequestParcel(): Any {
+    private fun buildTetheringRequest(type: Int, skipEntitlement: Boolean): Any {
         val builderClass = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
-        val builder = builderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(0)
-        return builderClass.getMethod("build").invoke(builder)
-            .let { request -> request.javaClass.getMethod("getParcel").invoke(request) }
+        val builder = builderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(type)
+        if (skipEntitlement) {
+            // Stops a carrier provisioning screen from blocking a background start.
+            val bool = Boolean::class.javaPrimitiveType!!
+            builderClass.getMethod("setExemptFromEntitlementCheck", bool).invoke(builder, true)
+            builderClass.getMethod("setShouldShowEntitlementUi", bool).invoke(builder, false)
+        }
+        return builderClass.getMethod("build").invoke(builder)!!
     }
 
-    private fun requestHotspotManager(enabled: Boolean) {
+    private fun buildHotspotRequestParcel(skipEntitlement: Boolean): Any {
+        val request = buildTetheringRequest(0, skipEntitlement)
+        return request.javaClass.getMethod("getParcel").invoke(request)!!
+    }
+
+    private fun requestHotspotManager(enabled: Boolean, skipEntitlement: Boolean) {
         val context = shellContext()
         val manager = context.getSystemService("tethering")
             ?: throw IllegalStateException("TetheringManager unavailable")
@@ -341,9 +425,7 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
                 null
             }
         )
-        val requestBuilder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
-            .getConstructor(Int::class.javaPrimitiveType).newInstance(wifiType)
-        val request = requestBuilder.javaClass.getMethod("build").invoke(requestBuilder)
+        val request = buildTetheringRequest(wifiType, skipEntitlement)
         val executor = Executor { command -> command.run() }
         managerClass.getMethod(
             "startTethering", request.javaClass, Executor::class.java, callbackClass
@@ -422,27 +504,43 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
         throw lastError ?: NoSuchMethodException("no $method(${argVariants.firstOrNull()?.size ?: 0} args) overload matched")
     }
 
+    /**
+     * The clipboard service rejects a package name that does not belong to the calling uid. A shell server is
+     * "com.android.shell" (what scrcpy uses); "android" is only valid for system/root, so both are tried in the
+     * order that suits our uid. Signatures vary by release: attribution tag (13+) and device id (14+).
+     */
+    private fun clipboardArgs(vararg leading: Any?): List<List<Any?>> {
+        val packages = if (runningAsUid == 0) listOf("android", "com.android.shell")
+        else listOf("com.android.shell", "android")
+        return packages.flatMap { pkg ->
+            listOf(
+                listOf(*leading, pkg, null, 0, 0),
+                listOf(*leading, pkg, null, 0),
+                listOf(*leading, pkg, 0, 0),
+                listOf(*leading, pkg, 0),
+                listOf(*leading, pkg),
+            )
+        }
+    }
+
     private fun readClipboardText(): String {
         return try {
             val svc = clipboardService()
-            // (pkg, attributionTag, userId) -> (pkg, userId) -> (pkg) -> (pkg, attributionTag, deviceId, userId)
-            val clip = tryVariants(
-                svc, "getPrimaryClip",
-                listOf(
-                    listOf("android", null, 0),
-                    listOf("android", 0),
-                    listOf("android"),
-                    listOf("android", null, 0, 0),
-                ),
-            ) ?: return ""
+            val clip = tryVariants(svc, "getPrimaryClip", clipboardArgs()) ?: return ""
             val itemCount = clip.javaClass.getMethod("getItemCount").invoke(clip) as Int
             if (itemCount == 0) return ""
             val item = clip.javaClass.getMethod("getItemAt", Int::class.javaPrimitiveType).invoke(clip, 0)
             val text = item.javaClass.getMethod("getText").invoke(item) as? CharSequence
             if (text.isNullOrEmpty()) return ""
+            val description = runCatching { clip.javaClass.getMethod("getDescription").invoke(clip) }.getOrNull()
+            // Never hand out a clip the source app marked as sensitive (passwords, one-time codes).
+            val sensitive = runCatching {
+                val extras = description!!.javaClass.getMethod("getExtras").invoke(description) as android.os.PersistableBundle
+                extras.getBoolean("android.content.extra.IS_SENSITIVE", false)
+            }.getOrDefault(false)
+            if (sensitive) return ""
             val timestamp = runCatching {
-                val desc = clip.javaClass.getMethod("getDescription").invoke(clip)
-                desc.javaClass.getMethod("getTimestamp").invoke(desc) as Long
+                description!!.javaClass.getMethod("getTimestamp").invoke(description) as Long
             }.getOrDefault(0L)
             org.json.JSONObject().put("text", text.toString()).put("timestamp", timestamp).toString()
         } catch (e: Throwable) {
@@ -456,15 +554,7 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
             val clipData = Class.forName("android.content.ClipData")
                 .getMethod("newPlainText", CharSequence::class.java, CharSequence::class.java)
                 .invoke(null, "Voltless", text)
-            tryVariants(
-                svc, "setPrimaryClip",
-                listOf(
-                    listOf(clipData, "android", null, 0),
-                    listOf(clipData, "android", 0),
-                    listOf(clipData, "android"),
-                    listOf(clipData, "android", null, 0, 0),
-                ),
-            )
+            tryVariants(svc, "setPrimaryClip", clipboardArgs(clipData))
             "OK"
         } catch (e: Throwable) {
             "FAILED: ${controlError(e)}"

@@ -48,7 +48,7 @@ object PrivServerMain {
         killStaleServers()
         Looper.prepareMainLooper()
 
-        val service = PrivServiceImpl(runningAsUid = uid)
+        val service = PrivServiceImpl(runningAsUid = uid, applicationId = applicationId)
         this.service = service
 
         // Deliver our binder to the app process. Retries a few times since, on the wireless-adb

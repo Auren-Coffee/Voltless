@@ -52,10 +52,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class ClipStatus(val text: String, val error: Boolean)
 
-@SuppressLint("MissingPermission")
-private fun bluetoothDeviceName(device: BluetoothDevice): String =
-    runCatching { device.name }.getOrNull() ?: "laptop"
-
 /**
  * Clipboard sync over an encrypted Wi-Fi link ([WifiClip]) when the laptop has one open, otherwise over its own
  * Bluetooth RFCOMM service (see [ClipWire.SERVICE_UUID]). Independent of the file-transfer control channel. Mirrors `src/clipboard.rs` on the laptop.
@@ -120,7 +116,7 @@ class ClipManager(
     ) {
         constructor(socket: BluetoothSocket, device: BluetoothDevice) : this(
             socket.inputStream, socket.outputStream, { socket.close() }, device.address,
-            bluetoothDeviceName(device),
+            runCatching { device.name }.getOrNull() ?: "laptop",
         )
         val wifi get() = address == null
         val out = Channel<OutItem>(Channel.UNLIMITED)
@@ -321,6 +317,8 @@ class ClipManager(
     }
 
     private suspend fun pollPrivilegedClipboard() {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        if (pm != null && !pm.isInteractive) return // screen off: save battery
         if (System.currentTimeMillis() < ignoreUntil) return // ours, just applied; don't bounce it right back
         val raw = ShizukuBridge.call(ctx) { it.getClipboardText() }
         if (raw.isEmpty() || raw.startsWith("FAILED")) return
@@ -408,6 +406,14 @@ class ClipManager(
     private suspend fun flushPending(manual: Boolean): Unit = sendLock.withLock {
         val queued = pendingOut ?: return@withLock
         var link = liveLink()
+        // Enforce 1 MiB rule: if no Wi-Fi clipboard link is active, do NOT push > 1 MiB payloads over Bluetooth.
+        if ((link == null || !link.wifi) && queued.payload.data.size > com.voltless.companion.protocol.Wire.BT_DIRECT_MAX_BYTES) {
+            if (link == null || !link.wifi) {
+                pendingOut = null
+                report("Clipboard item > 1 MB requires Wi-Fi/hotspot connection (skipped over Bluetooth to save battery).", true, queued.toast)
+                return@withLock
+            }
+        }
         if (link == null) {
             // A file transfer is using the radios (Bluetooth control link, Wi-Fi/hotspot): wait for it rather than
             // adding a competing Bluetooth dial. The clip stays queued.
@@ -800,7 +806,7 @@ class ClipManager(
         const val MAX_FAILURES = 5
         /** How often to poll the privileged clipboard reader while sync is on and it's ready. Cheap: a single short
          * binder call returning at most a small JSON string, so sub-second polling is fine. */
-        const val PRIV_POLL_MS = 700L
+        const val PRIV_POLL_MS = 1_200L
         /** Slower idle poll so re-checking "is privileged access ready yet" doesn't spin needlessly. */
         const val PRIV_IDLE_POLL_MS = 3_000L
     }

@@ -69,27 +69,55 @@ class HotspotManager(private val ctx: Context, private val prefs: Prefs, @Suppre
             HotspotMethod.AUTO -> if (shizuku) Used.SHIZUKU else Used.LOCAL_ONLY
         }
 
-        var creds: Pair<String, String>?
         when (use) {
-            Used.SHIZUKU -> {
-                val r = ShizukuBridge.call(ctx) { it.setHotspot(true) }
-                if (!r.startsWith("OK")) throw UserError(r.removePrefix("FAILED: ").take(300))
-                val ip = awaitIp(20_000) ?: run { stopShizuku(); throw UserError("The hotspot started but no usable network address appeared.") }
-                creds = credentialsFromShizukuOrManual()
-                if (creds == null) { stopShizuku(); throw UserError("The hotspot started but its name and password can't be read. Enter them under Settings > Hotspot.") }
-                refresh()
-                Lease(Access(creds.first, creds.second, ip), true, Used.SHIZUKU)
+            Used.SHIZUKU -> try {
+                startPrivileged()
+            } catch (e: UserError) {
+                // Auto mode: the local-only hotspot needs no privileged server, so it is still worth a try.
+                if (method != HotspotMethod.AUTO || !hasLocalOnlyPermission()) throw e
+                try {
+                    startLocalLease()
+                } catch (fallback: UserError) {
+                    throw UserError("${e.message} The local-only fallback also failed: ${fallback.message}")
+                }
             }
-            Used.LOCAL_ONLY -> {
-                if (!hasLocalOnlyPermission()) throw UserError("Allow the 'Nearby devices' / location permission to use the local-only hotspot.")
-                startLocalOnly()
-                val ip = awaitIp(20_000) ?: run { closeLocalOnly(); throw UserError("The local-only hotspot started but no usable network address appeared.") }
-                creds = reservationCreds()
-                if (creds == null) { closeLocalOnly(); throw UserError("This phone did not report the local-only hotspot's credentials.") }
-                refresh()
-                Lease(Access(creds.first, creds.second, ip), true, Used.LOCAL_ONLY)
-            }
+            Used.LOCAL_ONLY -> startLocalLease()
         }
+    }
+
+    private suspend fun startPrivileged(): Lease {
+        val began = System.currentTimeMillis()
+        var r = ShizukuBridge.call(ctx) { it.setHotspot(true) }
+        // Retry only a quick failure; a slow one has already been through every route.
+        if (!r.startsWith("OK") && System.currentTimeMillis() - began < 20_000) {
+            // The radio is often still busy from a previous stop: settle, then ask once more.
+            delay(1_500)
+            r = ShizukuBridge.call(ctx) { it.setHotspot(true) }
+        }
+        if (!r.startsWith("OK")) throw UserError(r.removePrefix("FAILED: ").take(300))
+        val ip = awaitIp(20_000) ?: run { stopShizuku(); throw UserError("The hotspot started but no usable network address appeared.") }
+        var creds = credentialsFromShizukuOrManual()
+        var tries = 0
+        while (creds == null && tries++ < 3) {
+            delay(700)
+            creds = credentialsFromShizukuOrManual()
+        }
+        if (creds == null) {
+            stopShizuku()
+            throw UserError("The hotspot started but its name and password can't be read. Enter them under Settings > Hotspot.")
+        }
+        refresh()
+        return Lease(Access(creds.first, creds.second, ip), true, Used.SHIZUKU)
+    }
+
+    private suspend fun startLocalLease(): Lease {
+        if (!hasLocalOnlyPermission()) throw UserError("Allow the 'Nearby devices' / location permission to use the local-only hotspot.")
+        startLocalOnly()
+        val ip = awaitIp(20_000) ?: run { closeLocalOnly(); throw UserError("The local-only hotspot started but no usable network address appeared.") }
+        val creds = reservationCreds()
+            ?: run { closeLocalOnly(); throw UserError("This phone did not report the local-only hotspot's credentials.") }
+        refresh()
+        return Lease(Access(creds.first, creds.second, ip), true, Used.LOCAL_ONLY)
     }
 
     /** Stops the hotspot only if [lease] says we started it. Safe to call from a cancelled coroutine. */

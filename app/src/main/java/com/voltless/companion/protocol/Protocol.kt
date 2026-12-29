@@ -1,5 +1,6 @@
 package com.voltless.companion.protocol
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -19,6 +20,13 @@ object Wire {
 
     /** `session_id` carried by Ping/Pong (same as `HEARTBEAT_SESSION` in protocol.rs). */
     const val HEARTBEAT_SESSION = "heartbeat"
+
+    /** Files <= 1 MiB use Bluetooth RFCOMM directly when no shared Wi-Fi/hotspot link is active. */
+    const val BT_DIRECT_MAX_BYTES = 1024L * 1024L
+
+    /** Raw bytes per [ControlMsg.BtFileChunk] (about 16 KiB after base64). */
+    const val BT_CHUNK_BYTES = 12 * 1024
+
     const val CHUNK = 64 * 1024
     const val TAG_LEN = 16
     const val MAX_LINE = 1 shl 20
@@ -38,7 +46,7 @@ data class Endpoint(val ip: String, val port: Int)
 sealed class ControlMsg {
     abstract val sessionId: String
 
-    /** Linux -> Android. [endpoint] is only a hint: the laptop's own Wi-Fi address. */
+    /** Linux -> Android. [endpoint] is only a hint; [btInline] = true means file <= 1 MiB comes over Bluetooth chunks. */
     class SendOffer(
         override val sessionId: String,
         val filename: String,
@@ -46,6 +54,7 @@ sealed class ControlMsg {
         val sha256: String,
         val key: ByteArray,
         val endpoint: Endpoint?,
+        val btInline: Boolean = false,
     ) : ControlMsg()
 
     class Accept(override val sessionId: String) : ControlMsg()
@@ -63,7 +72,7 @@ sealed class ControlMsg {
     /** Android -> Linux: sent the instant we start switching the hotspot on, so the laptop starts scanning at once. */
     class HotspotStarting(override val sessionId: String) : ControlMsg()
 
-    /** Android -> Linux: "I want to push a file to you." [endpoint] is only a hint: our own address on a network we are attached to. */
+    /** Android -> Linux: "I want to push a file to you." [btInline] = true means file <= 1 MiB goes over Bluetooth chunks. */
     class ReceiveRequest(
         override val sessionId: String,
         val filename: String,
@@ -74,10 +83,14 @@ sealed class ControlMsg {
         val ssid: String?,
         val password: String?,
         val endpoint: Endpoint?,
+        val btInline: Boolean = false,
     ) : ControlMsg()
 
     /** Linux -> Android: the laptop's listening endpoint. The key is NOT repeated here. */
     class ReceiveReady(override val sessionId: String, val endpoint: Endpoint) : ControlMsg()
+
+    /** Either side: one base64-encoded chunk of a small (<= 1 MiB) file sent inline over Bluetooth RFCOMM. */
+    class BtFileChunk(override val sessionId: String, val seq: Int, val data: String) : ControlMsg()
 
     /** Either side -> other, first message on a new control channel (any transport). Mirrors `ControlMsg::Hello`. */
     class Hello(
@@ -100,12 +113,7 @@ sealed class ControlMsg {
     class Cancel(override val sessionId: String) : ControlMsg()
     class Done(override val sessionId: String, val ok: Boolean, val message: String) : ControlMsg()
 
-    /**
-     * Either side, only over Bluetooth: "are you still there?". Mirrors
-     * `ControlMsg::Ping` in protocol.rs -- see that doc comment for why this
-     * exists (MT7921-class combo chips silently dropping the ACL link).
-     * [sessionId] is always [Wire.HEARTBEAT_SESSION].
-     */
+    /** Either side, only over Bluetooth: keepalive probe. */
     class Ping(override val sessionId: String) : ControlMsg()
 
     /** Reply to [Ping]. */
@@ -117,6 +125,7 @@ sealed class ControlMsg {
                 .put("session_id", sessionId).put("filename", filename).put("size", size)
                 .put("sha256", sha256).put("key", keyJson(key))
                 .also { if (endpoint != null) it.put("endpoint", endpoint.toJson()) }
+                .also { if (btInline) it.put("bt_inline", true) }
             is Hello -> "Hello" to JSONObject()
                 .put("session_id", sessionId).put("device_id", deviceId).put("device_name", deviceName)
                 .put("transports", JSONArray(transports))
@@ -137,8 +146,11 @@ sealed class ControlMsg {
                 .put("sha256", sha256).put("key", keyJson(key)).put("hotspot_active", hotspotActive)
                 .put("ssid", ssid ?: JSONObject.NULL).put("password", password ?: JSONObject.NULL)
                 .also { if (endpoint != null) it.put("endpoint", endpoint.toJson()) }
+                .also { if (btInline) it.put("bt_inline", true) }
             is ReceiveReady -> "ReceiveReady" to JSONObject()
                 .put("session_id", sessionId).put("endpoint", endpoint.toJson())
+            is BtFileChunk -> "BtFileChunk" to JSONObject()
+                .put("session_id", sessionId).put("seq", seq).put("data", data)
             is Cancel -> "Cancel" to JSONObject().put("session_id", sessionId)
             is Done -> "Done" to JSONObject()
                 .put("session_id", sessionId).put("ok", ok).put("message", message)
@@ -160,6 +172,7 @@ sealed class ControlMsg {
                     "SendOffer" -> SendOffer(
                         sid, b.getString("filename"), b.getLong("size"), b.getString("sha256"),
                         keyOf(b.getJSONArray("key")), optEndpoint(b),
+                        btInline = b.optBoolean("bt_inline", false),
                     )
                     "Hello" -> Hello(
                         sid, b.getString("device_id"), b.getString("device_name"),
@@ -181,8 +194,10 @@ sealed class ControlMsg {
                         sid, b.getString("filename"), b.getLong("size"), b.getString("sha256"),
                         keyOf(b.getJSONArray("key")), b.optBoolean("hotspot_active", false),
                         optString(b, "ssid"), optString(b, "password"), optEndpoint(b),
+                        btInline = b.optBoolean("bt_inline", false),
                     )
                     "ReceiveReady" -> ReceiveReady(sid, endpointOf(b.getJSONObject("endpoint")))
+                    "BtFileChunk" -> BtFileChunk(sid, b.getInt("seq"), b.getString("data"))
                     "Cancel" -> Cancel(sid)
                     "Done" -> Done(sid, b.getBoolean("ok"), b.getString("message"))
                     "Ping" -> Ping(sid)
@@ -195,6 +210,12 @@ sealed class ControlMsg {
                 throw ProtocolException("invalid $tag: ${e.message}")
             }
         }
+
+        fun encodeChunk(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): String =
+            Base64.encodeToString(bytes, offset, length, Base64.NO_WRAP)
+
+        fun decodeChunk(data: String): ByteArray? =
+            try { Base64.decode(data, Base64.NO_WRAP) } catch (_: IllegalArgumentException) { null }
 
         /** JSON null and a missing key both mean "absent" (org.json's optString would turn null into "null"). */
         private fun optString(o: JSONObject, name: String): String? = if (o.isNull(name)) null else o.getString(name)

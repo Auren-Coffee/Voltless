@@ -4,7 +4,11 @@ import android.util.Log
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.PowerManager
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import android.provider.OpenableColumns
 import com.voltless.companion.bluetooth.BtManager
 import com.voltless.companion.bluetooth.ControlChannel
@@ -91,6 +95,7 @@ private const val CONNECT_RETRY_MS = 20_000L
 private const val OFFER_DECISION_MS = 60_000L
 /** After the final ack, how long we give the laptop's own `Done` to arrive (it can still report a late failure). */
 private const val FINAL_DONE_MS = 2_000L
+private const val SEND_ATTEMPTS = 3
 
 class TransferEngine(
     private val ctx: Context,
@@ -107,6 +112,7 @@ class TransferEngine(
     val busy = MutableStateFlow(false)
 
     private val busyFlag = AtomicBoolean(false)
+    private val sendQueue = ArrayDeque<Uri>()
     private var job: Job? = null
     @Volatile private var session: Session? = null
     /** The one persistent control channel to the laptop (whichever side opened it). */
@@ -122,10 +128,28 @@ class TransferEngine(
 
     // ------------------------------------------------------------------ public API
 
-    fun send(uri: Uri) {
-        if (!busyFlag.compareAndSet(false, true)) { ui.value = TransferUi(Phase.FAILED, detail = "Another transfer is already in progress."); return }
+    fun send(uri: Uri) = sendAll(listOf(uri))
+
+    /** Sends one or more files sequentially (e.g. from native file manager Share > Voltless). */
+    fun sendAll(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        synchronized(sendQueue) {
+            uris.forEach { sendQueue.addLast(it) }
+        }
+        startNextSendIfIdle()
+    }
+
+    private fun startNextSendIfIdle() {
+        val next = synchronized(sendQueue) {
+            if (!busyFlag.compareAndSet(false, true)) return
+            sendQueue.removeFirstOrNull()
+        }
+        if (next == null) {
+            busyFlag.set(false)
+            return
+        }
         busy.value = true
-        job = scope.launch { runSend(uri) }
+        job = scope.launch { runSend(next) }
     }
 
     fun cancel() {
@@ -177,7 +201,7 @@ class TransferEngine(
             // Someone else may have finished opening (or the laptop dialled in) while we waited for the lock.
             usable()?.let { return@withLock it }
             val standby = active?.takeIf { !it.isClosed } // a Bluetooth link we can fall back to at once
-            val viaWifi = if (!hasLan()) null else try {
+            var viaWifi = if (!hasLan()) null else try {
                 if (standby == null) wifi.connect() else withTimeoutOrNull(UPGRADE_TIMEOUT_MS) { wifi.connect() }
             } catch (e: CancellationException) {
                 throw e
@@ -186,9 +210,21 @@ class TransferEngine(
                 null
             }
             if (viaWifi == null && standby != null && !standby.isClosed) return@withLock standby
-            val ch = viaWifi ?: run {
+            val ch = viaWifi ?: try {
                 if (!bt.isEnabled) Radios.ensureBluetooth(ctx)
                 bt.connectAny()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Bluetooth failed too: the dialling may have taken long enough for Wi-Fi to have come back.
+                viaWifi = if (!hasLan()) null else try {
+                    wifi.connect()
+                } catch (w: CancellationException) {
+                    throw w
+                } catch (_: Exception) {
+                    null
+                }
+                viaWifi ?: throw e
             }
             active = ch
             scope.launch { handleIncoming(ch) }
@@ -209,6 +245,7 @@ class TransferEngine(
         var hotspotJob: kotlinx.coroutines.Deferred<HotspotManager.Lease>? = null
         var pfd: ParcelFileDescriptor? = null
         val wake = acquireWake()
+        val wifiLock = acquireWifiLock()
         val speed = Speed()
         try {
             set(Phase.PREPARING, true, meta.name, 0, "Reading file…")
@@ -230,7 +267,9 @@ class TransferEngine(
             val running = Net.hotspotAddress(ctx)?.hostAddress
             val wifiIp = if (prefs.reuseWifi.value) Net.wifiClientAddress(ctx)?.hostAddress else null
             fun startHotspot() { if (hotspotJob == null) hotspotJob = scope.async { hotspot.ensureActive() } }
-            if (running != null || wifiIp == null) startHotspot()
+            // Only start the hotspot eagerly when the file is KNOWN to exceed the 1 MiB Bluetooth limit (or a hotspot is already running).
+            val knownLarge = meta.size > Wire.BT_DIRECT_MAX_BYTES
+            if (running != null || (wifiIp == null && knownLarge)) startHotspot()
 
             set(Phase.CONNECTING_BT, true, meta.name, meta.size, "Connecting to ${prefs.deviceName.value ?: "laptop"}…")
             var ctl = obtainChannel()
@@ -239,13 +278,31 @@ class TransferEngine(
             inbox = inb
             s.check()
 
-            // A control link that came over Bluetooth only means the Wi-Fi control link could not be opened (mDNS can
-            // be slow or blocked); it does NOT prove the laptop is off our Wi-Fi network. Starting the hotspot here
-            // would often knock the phone off the very Wi-Fi both devices share, so only start it eagerly when we have
-            // no shared network to offer. Otherwise the request carries our Wi-Fi address as a hint: the laptop accepts
-            // it directly if it is on that subnet, or answers `hotspot-required` and the fallback below starts the
-            // hotspot, one round trip later.
-            if (ctl.remote.transport == "bluetooth" && wifiIp == null) startHotspot()
+            // The cached channel may be stale: reopen and resend instead of failing the transfer.
+            suspend fun sendReliably(msg: ControlMsg) {
+                for (attempt in 1..SEND_ATTEMPTS) {
+                    try {
+                        ctl.send(msg)
+                        return
+                    } catch (e: IOException) {
+                        if (attempt == SEND_ATTEMPTS) throw e
+                        inb.close(); ctl.close()
+                        delay(700L * attempt)
+                        s.check()
+                        ctl = obtainChannel()
+                        chan = ctl
+                        inb = ctl.session(s.id)
+                        inbox = inb
+                    }
+                }
+            }
+
+            // Decide if we can send inline over Bluetooth (small <= 1 MiB file when no Wi-Fi/hotspot link is active).
+            val initialBtInline = ctl.remote.transport == "bluetooth" && running == null && wifiIp == null &&
+                meta.size in 0L..Wire.BT_DIRECT_MAX_BYTES
+            if (ctl.remote.transport == "bluetooth" && wifiIp == null && !initialBtInline && meta.size > Wire.BT_DIRECT_MAX_BYTES) {
+                startHotspot()
+            }
             if (hotspotJob != null) {
                 set(Phase.STARTING_HOTSPOT, true, meta.name, meta.size, "Starting hotspot…")
                 runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) } // laptop starts scanning right now
@@ -255,6 +312,38 @@ class TransferEngine(
             meta = meta.copy(size = realSize)
             val m = meta
 
+            val useBtInline = ctl.remote.transport == "bluetooth" && running == null && wifiIp == null &&
+                realSize <= Wire.BT_DIRECT_MAX_BYTES && hotspotJob == null
+            if (useBtInline) {
+                val reqInline = receiveRequest(s.id, m, sha, key, false, null, null, btInline = true)
+                sendReliably(reqInline)
+                set(Phase.WAITING_ACCEPT, true, m.name, m.size, "Waiting for the laptop to accept (Bluetooth)…")
+                val replyInline = awaitReply(inb, ACCEPT_TIMEOUT_MS)
+                when (replyInline) {
+                    is ControlMsg.Accept -> {
+                        val laptopDone = CompletableDeferred<ControlMsg.Done>()
+                        val watcher = scope.launch { watchControl(inb, s, laptopDone) }
+                        try {
+                            set(Phase.TRANSFERRING, true, m.name, m.size, "Sending over Bluetooth…")
+                            sendOverBluetooth(ctl, s.id, file, uri, s, m.size, speed)
+                            val fd = withTimeoutOrNull(15_000L) { laptopDone.await() }
+                            if (fd != null && !fd.ok) throw UserError("The laptop reported: ${fd.message}")
+                        } finally { watcher.cancel() }
+                        runCatching { ctl.send(ControlMsg.Done(s.id, true, "ok")) }
+                        finish(true, true, m, "Sent over Bluetooth to ${prefs.deviceName.value ?: "laptop"}", null)
+                        return
+                    }
+                    is ControlMsg.Reject -> {
+                        if (replyInline.reason != Wire.REJECT_HOTSPOT_REQUIRED) {
+                            throw UserError("The laptop declined: ${replyInline.reason}")
+                        }
+                        // Older laptop build requested hotspot fallback; proceed below.
+                    }
+                    else -> throw UserError("The laptop cancelled the transfer.")
+                }
+            }
+
+            if (running == null && wifiIp == null && realSize > Wire.BT_DIRECT_MAX_BYTES) startHotspot()
             var access: HotspotManager.Access? = null
             var hint: String? = running ?: wifiIp
             hotspotJob?.let { job ->
@@ -267,18 +356,8 @@ class TransferEngine(
             }
             s.check()
 
-            var req = receiveRequest(s.id, m, sha, key, lease?.startedByUs == true, access, hint)
-            try {
-                ctl.send(req)
-            } catch (_: IOException) {
-                // The cached channel was stale: open a fresh one and retry once.
-                inb.close(); ctl.close()
-                ctl = obtainChannel()
-                chan = ctl
-                inb = ctl.session(s.id)
-                inbox = inb
-                ctl.send(req)
-            }
+            var req = receiveRequest(s.id, m, sha, key, lease?.startedByUs == true, access, hint, btInline = false)
+            sendReliably(req)
 
             set(Phase.WAITING_ACCEPT, true, m.name, m.size, "Waiting for the laptop to accept…")
             var reply = awaitReply(inb, ACCEPT_TIMEOUT_MS)
@@ -290,7 +369,7 @@ class TransferEngine(
                 lease = l; access = l.access; hint = l.access.ip
                 s.check()
                 req = receiveRequest(s.id, m, sha, key, l.startedByUs, access, hint)
-                ctl.send(req)
+                sendReliably(req)
                 reply = awaitReply(inb, ACCEPT_TIMEOUT_MS)
             }
             when (val r = reply) {
@@ -335,6 +414,7 @@ class TransferEngine(
                 inbox?.close()
                 hotspot.release(lease)
                 release(wake)
+                releaseWifiLock(wifiLock)
             }
             endSession(s)
         }
@@ -342,10 +422,11 @@ class TransferEngine(
 
     private fun receiveRequest(
         sid: String, m: Meta, sha: String, key: ByteArray, startedHotspot: Boolean,
-        access: HotspotManager.Access?, hintIp: String?,
+        access: HotspotManager.Access?, hintIp: String?, btInline: Boolean = false,
     ) = ControlMsg.ReceiveRequest(
         sid, m.name, m.size, sha, key, startedHotspot,
         access?.ssid, access?.password, hintIp?.let { Endpoint(it, Wire.TRANSFER_PORT) },
+        btInline = btInline,
     )
 
     // ------------------------------------------------------------------ Linux -> Android
@@ -366,6 +447,7 @@ class TransferEngine(
         var target: IncomingFile? = null
         var preHotspot: kotlinx.coroutines.Deferred<HotspotManager.Lease>? = null
         val wake = acquireWake()
+        val wifiLock = acquireWifiLock()
         val speed = Speed()
         try {
             val safe = sanitizeFileName(offer.filename)
@@ -381,8 +463,9 @@ class TransferEngine(
             val hs0 = Net.hotspotAddress(ctx)?.hostAddress
             val mine0 = offer.endpoint?.ip?.let { Net.localAddressOnSubnetOf(it) }
             val sharedOk = mine0 != null && (mine0 == hs0 || prefs.reuseWifi.value)
-            // Auto-accepting with no shared network: the hotspot is the only way, so start it while we reply.
-            if (prefs.autoAccept.value && !sharedOk) preHotspot = scope.async { hotspot.ensureActive() }
+            val isBtInline = offer.btInline && offer.size <= Wire.BT_DIRECT_MAX_BYTES
+            // Auto-accepting with no shared network and NOT inline Bluetooth: start hotspot in parallel.
+            if (prefs.autoAccept.value && !sharedOk && !isBtInline) preHotspot = scope.async { hotspot.ensureActive() }
             val accepted = if (prefs.autoAccept.value) true else {
                 val d = CompletableDeferred<Boolean>()
                 decision = d
@@ -398,11 +481,21 @@ class TransferEngine(
                 return
             }
             chan.send(ControlMsg.Accept(offer.sessionId))
+            if (isBtInline) {
+                target = withContext(Dispatchers.IO) { Storage.create(ctx, prefs.saveTree.value, safe) }
+                set(Phase.TRANSFERRING, false, safe, offer.size, "Receiving over Bluetooth…")
+                val t = checkNotNull(target)
+                receiveOverBluetooth(inbox, s, offer.size, offer.sha256, t.out, speed)
+                withContext(Dispatchers.IO) { t.commit() }
+                runCatching { chan.send(ControlMsg.Done(offer.sessionId, true, "ok")) }
+                finish(true, false, meta, "Received over Bluetooth from $from", target?.uri)
+                return
+            }
             if (preHotspot != null) runCatching { chan.send(ControlMsg.HotspotStarting(offer.sessionId)) }
 
             val key = offer.key
             // We are always the TCP server in this direction: the laptop dials us, on the shared network or our hotspot.
-            val srv = s.track(ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(Wire.TRANSFER_PORT), 4) })
+            val srv = s.track(bindTransferServer())
             val watcher = scope.launch { watchControl(inbox, s, null) }
             try {
                 var conn: SecureConn? = null
@@ -450,6 +543,7 @@ class TransferEngine(
                 inbox.close()
                 hotspot.release(lease)
                 release(wake)
+                releaseWifiLock(wifiLock)
             }
             endSession(s)
         }
@@ -529,6 +623,24 @@ class TransferEngine(
         } catch (_: IOException) {
             // Bluetooth dropped: the Wi-Fi transfer may still complete.
         }
+    }
+
+    /** The port can stay busy for a moment after the previous transfer: retry before giving up. */
+    private suspend fun bindTransferServer(): ServerSocket {
+        var last: IOException? = null
+        repeat(6) {
+            val server = ServerSocket()
+            try {
+                server.reuseAddress = true
+                server.bind(InetSocketAddress(Wire.TRANSFER_PORT), 4)
+                return server
+            } catch (e: IOException) {
+                last = e
+                runCatching { server.close() }
+                delay(500)
+            }
+        }
+        throw UserError("Port ${Wire.TRANSFER_PORT} is busy on this phone (${last?.message}).")
     }
 
     /**
@@ -629,6 +741,7 @@ class TransferEngine(
         job = null
         busyFlag.set(false)
         busy.value = false
+        startNextSendIfIdle()
     }
 
     private fun acquireWake(): PowerManager.WakeLock? = runCatching {
@@ -637,4 +750,79 @@ class TransferEngine(
     }.getOrNull()
 
     private fun release(w: PowerManager.WakeLock?) { runCatching { if (w?.isHeld == true) w.release() } }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock(): WifiManager.WifiLock? = runCatching {
+        val wm = ctx.applicationContext.getSystemService(WifiManager::class.java) ?: return null
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                   else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wm.createWifiLock(mode, "Voltless:transfer").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }.getOrNull()
+
+    private fun releaseWifiLock(w: WifiManager.WifiLock?) { runCatching { if (w?.isHeld == true) w.release() } }
+
+    /** Streams a small (<= 1 MiB) file inline over Bluetooth RFCOMM control channel. */
+    private suspend fun sendOverBluetooth(
+        ctl: ControlChannel,
+        sessionId: String,
+        file: ParcelFileDescriptor,
+        uri: Uri,
+        s: Session,
+        totalSize: Long,
+        speed: Speed,
+    ) = withContext(Dispatchers.IO) {
+        val stream = openStream(file, uri, s)
+        val buf = ByteArray(Wire.BT_CHUNK_BYTES)
+        var seq = 0
+        var sent = 0L
+        while (true) {
+            s.check()
+            val n = stream.read(buf)
+            if (n <= 0) break
+            val b64 = ControlMsg.encodeChunk(buf, 0, n)
+            ctl.send(ControlMsg.BtFileChunk(sessionId, seq++, b64))
+            sent += n
+            progress(sent, totalSize, speed, "Sending over Bluetooth…", Phase.TRANSFERRING)
+        }
+    }
+
+    /** Receives a small (<= 1 MiB) file inline over Bluetooth RFCOMM control channel. */
+    private suspend fun receiveOverBluetooth(
+        inbox: ControlChannel.Inbox,
+        s: Session,
+        expectedSize: Long,
+        expectedSha256: String,
+        out: java.io.OutputStream,
+        speed: Speed,
+    ) {
+        val hasher = MessageDigest.getInstance("SHA-256")
+        var received = 0L
+        var nextSeq = 0
+        while (received < expectedSize) {
+            s.check()
+            val msg = inbox.recv(30_000L)
+            when (msg) {
+                is ControlMsg.BtFileChunk -> {
+                    if (msg.seq != nextSeq) throw UserError("Bluetooth chunk out of order ($nextSeq vs ${msg.seq})")
+                    val bytes = ControlMsg.decodeChunk(msg.data) ?: throw UserError("Corrupt Bluetooth chunk")
+                    if (received + bytes.size > expectedSize) throw UserError("Received more data than announced")
+                    withContext(Dispatchers.IO) { out.write(bytes) }
+                    hasher.update(bytes)
+                    received += bytes.size
+                    nextSeq++
+                    progress(received, expectedSize, speed, "Receiving over Bluetooth…", Phase.TRANSFERRING)
+                }
+                is ControlMsg.Cancel -> throw CancellationException("cancelled")
+                is ControlMsg.Done -> if (!msg.ok) throw UserError("The laptop reported: ${msg.message}")
+                else -> {}
+            }
+        }
+        val actual = hasher.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            throw UserError("Checksum mismatch on Bluetooth transfer.")
+        }
+    }
 }

@@ -117,12 +117,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShare(i: Intent?) {
-        if (i?.action != Intent.ACTION_SEND) return
+        val action = i?.action ?: return
+        if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val uris = IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            i.action = Intent.ACTION_MAIN
+            if (uris.isEmpty()) { toast("Nothing to send."); return }
+            if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
+                toast("Pair this phone with your laptop (Bluetooth) or join the same Wi-Fi first.")
+                showSettings = true
+                return
+            }
+            sendUris(uris)
+            return
+        }
+        if (action != Intent.ACTION_SEND) return
         val uri = IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
         val sharedText = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         i.action = Intent.ACTION_MAIN
         if (uri == null) {
-            // Shared text (Share > Voltless on selected text) goes to the laptop's clipboard, not as a file.
             if (!sharedText.isNullOrEmpty()) { shareTextToClipboard(sharedText); return }
             toast("Nothing to send."); return
         }
@@ -149,9 +161,11 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Permissions -> Bluetooth on -> start the transfer (and the foreground service that keeps it alive). */
-    private fun sendUri(uri: Uri) {
+    private fun sendUri(uri: Uri) = sendUris(listOf(uri))
+
+    private fun sendUris(uris: List<Uri>) {
         pending = {
-            Core.engine.send(uri)      // marks the engine busy synchronously, so the service never stops itself
+            Core.engine.sendAll(uris)  // marks engine busy synchronously and queues multiple files
             Core.startService(this)
         }
         val missing = Perms.missing(this)

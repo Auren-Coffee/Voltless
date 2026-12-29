@@ -40,14 +40,18 @@ class WifiRemote(override val name: String, override val id: String?) : RemoteDe
 }
 
 /**
- * Newline-delimited JSON over one RFCOMM socket. The channel is long-lived and shared: a reader coroutine routes every
- * incoming message by `session_id`. A transfer registers its session with [session] and then sees only its own
- * messages; everything else (new offers from the laptop, stray late messages) lands in [idle], which the engine's
- * idle loop consumes. This lets an outgoing transfer and the idle listener use the same socket without stealing
- * each other's messages.
+ * Newline-delimited JSON over one RFCOMM or TCP socket. Long-lived and shared:
+ * a reader coroutine routes incoming messages by `session_id` to [session] inboxes
+ * or [idle].
  *
- * The channel is transport-agnostic: it only needs an input/output stream pair, a [RemoteDevice] description and a way
- * to close the underlying socket. Use [forBluetooth] / [forWifi] to build one.
+ * For Bluetooth, runs an adaptive low-battery heartbeat:
+ *  - Base interval 25 s (widens to 40 s / 60 s after misses), jittered +/-25%.
+ *  - Requires 2 consecutive missed replies (10 s timeout each) before dropping,
+ *    preventing false disconnects from brief A2DP/HFP or combo-chip hiccups.
+ *  - Automatically paused while [transferActive] is true so bulk transfers or
+ *    inline Bluetooth file chunks never trigger a false timeout.
+ *
+ * The heartbeat runs over Wi-Fi as well. A write that stays blocked longer than [WRITE_TIMEOUT_MS] closes the link.
  */
 class ControlChannel(
     private val input: InputStream,
@@ -57,14 +61,35 @@ class ControlChannel(
     private val scope: CoroutineScope,
 ) : Closeable {
     companion object {
-        private const val HEARTBEAT_INTERVAL_MS = 8_000L
-        private const val HEARTBEAT_TIMEOUT_MS = 6_000L
+        /** Set by Core so heartbeats pause during active transfers (low battery + zero false drops). */
+        @Volatile var transferActive: () -> Boolean = { false }
 
         fun forBluetooth(socket: BluetoothSocket, device: BluetoothDevice, scope: CoroutineScope) =
             ControlChannel(socket.inputStream, socket.outputStream, BluetoothRemote(device), { socket.close() }, scope)
 
-        fun forWifi(socket: Socket, remote: RemoteDevice, scope: CoroutineScope) =
-            ControlChannel(socket.getInputStream(), socket.getOutputStream(), remote, { socket.close() }, scope)
+        fun forWifi(socket: Socket, remote: RemoteDevice, scope: CoroutineScope): ControlChannel {
+            runCatching { socket.keepAlive = true }
+            runCatching { socket.tcpNoDelay = true }
+            return ControlChannel(socket.getInputStream(), socket.getOutputStream(), remote, { socket.close() }, scope)
+        }
+
+        private const val WRITE_TIMEOUT_MS = 15_000L
+
+        private const val HEARTBEAT_BASE_MS = 25_000L
+        private const val HEARTBEAT_TIMEOUT_MS = 10_000L
+        private const val MAX_CONSECUTIVE_MISSES = 2
+
+        private fun heartbeatIntervalMs(misses: Int): Long = when (misses) {
+            0 -> HEARTBEAT_BASE_MS
+            1 -> 40_000L
+            else -> 60_000L
+        }
+
+        /** +/-25% random jitter, same spread as Rust's `bluetooth::jittered`. */
+        private fun jitteredMs(baseMs: Long): Long {
+            val spread = baseMs / 4
+            return baseMs + kotlin.random.Random.nextLong(-spread, spread + 1)
+        }
     }
 
     private val general = Channel<ControlMsg>(Channel.UNLIMITED)
@@ -106,45 +131,70 @@ class ControlChannel(
 
     init {
         scope.launch(Dispatchers.IO) { readLoop() }
-        // Bluetooth-only: see ControlMsg.Ping's doc comment (mirrors
-        // protocol.rs) for why a plain socket read/write isn't enough to
-        // notice a dead RFCOMM link on an MT7921-class combo chip.
-        if (remote.transport == "bluetooth") scope.launch(Dispatchers.IO) { heartbeatLoop() }
+        // Both transports: a Wi-Fi peer that slept or roamed leaves a socket that looks open. The laptop answers
+        // Ping on either.
+        scope.launch(Dispatchers.IO) { heartbeatLoop() }
     }
 
-    /** Last time we saw proof of life: any received message (a Pong included). */
+    /** Last time we saw proof of life: any received message (Pong, Ping, chunks, offers). */
     @Volatile private var lastActivity: Long = System.currentTimeMillis()
+    @Volatile private var misses: Int = 0
 
     private suspend fun heartbeatLoop() {
         while (!isClosed) {
-            kotlinx.coroutines.delay(HEARTBEAT_INTERVAL_MS)
+            kotlinx.coroutines.delay(jitteredMs(heartbeatIntervalMs(misses)))
             if (isClosed) return
+
+            // Do not probe while a file transfer is active; the transfer itself watches the link.
+            if (transferActive()) {
+                misses = 0
+                continue
+            }
+
+            // If we received anything recently, skip sending a redundant Ping (saves battery).
+            val quietFor = System.currentTimeMillis() - lastActivity
+            if (quietFor < heartbeatIntervalMs(misses) / 2) {
+                misses = 0
+                continue
+            }
+
             val sentAt = System.currentTimeMillis()
             val sent = runCatching { send(ControlMsg.Ping(Wire.HEARTBEAT_SESSION)) }.isSuccess
             if (!sent) {
-                Log.w("Voltless", "Bluetooth heartbeat: write failed, closing the dead link")
+                Log.w("Voltless", "Link heartbeat: write failed, closing dead link")
                 close()
                 return
             }
+
             kotlinx.coroutines.delay(HEARTBEAT_TIMEOUT_MS)
             if (isClosed) return
-            if (lastActivity < sentAt) {
-                Log.w("Voltless", "Bluetooth heartbeat: no reply in time, closing the dead link")
-                close()
-                return
+            if (transferActive()) {
+                misses = 0
+                continue
+            }
+
+            if (lastActivity >= sentAt) {
+                misses = 0
+            } else {
+                misses++
+                Log.w("Voltless", "Link heartbeat miss $misses/$MAX_CONSECUTIVE_MISSES")
+                if (misses >= MAX_CONSECUTIVE_MISSES) {
+                    Log.w("Voltless", "Link heartbeat: no reply after $misses misses, closing dead link")
+                    close()
+                    return
+                }
             }
         }
     }
 
     private fun dispatch(msg: ControlMsg) {
         lastActivity = System.currentTimeMillis()
+        misses = 0
         when (msg) {
-            // Answer the laptop's heartbeat right away; never route it anywhere else.
             is ControlMsg.Ping -> {
                 scope.launch(Dispatchers.IO) { runCatching { send(ControlMsg.Pong(msg.sessionId)) } }
                 return
             }
-            // Reply to our own heartbeat Ping: lastActivity is already bumped above.
             is ControlMsg.Pong -> return
             else -> {}
         }
@@ -169,7 +219,6 @@ class ControlChannel(
                             try { dispatch(ControlMsg.parse(text)); garbage = 0 }
                             catch (e: ProtocolException) {
                                 Log.w("Voltless", "ignored control line: ${e.message}")
-                                // Not JSON at all twice in a row: some other service is on this channel.
                                 if (!text.trimStart().startsWith("{") && ++garbage >= 2) throw IOException("not a Voltless channel")
                             }
                         }
@@ -188,13 +237,26 @@ class ControlChannel(
     }
 
     suspend fun send(msg: ControlMsg) = withContext(Dispatchers.IO) {
+        if (isClosed) throw IOException("Control channel closed")
         val bytes = (msg.toLine() + "\n").toByteArray(Charsets.UTF_8)
-        synchronized(out) { out.write(bytes); out.flush() }
+        // A blocking socket write cannot be interrupted; closing the socket is what frees it.
+        val watchdog = scope.launch {
+            kotlinx.coroutines.delay(WRITE_TIMEOUT_MS)
+            Log.w("Voltless", "control write stalled, closing the link")
+            close()
+        }
+        try {
+            synchronized(out) { out.write(bytes); out.flush() }
+        } catch (e: IOException) {
+            close()
+            throw e
+        } finally {
+            watchdog.cancel()
+        }
     }
 
     override fun close() {
         isClosed = true
         runCatching { closer() }
     }
-
 }

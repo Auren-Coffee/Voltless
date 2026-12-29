@@ -63,4 +63,9 @@ class RestrictedPrivService(
     // every other app's clipboard in the background.
     override fun getClipboardText(): String = "FAILED: access denied"
     override fun setClipboardText(text: String): String = "FAILED: access denied"
+
+    // These change Voltless's own grants and the phone's radios: first-party only.
+    override fun setBluetooth(enabled: Boolean): String = "FAILED: access denied"
+    override fun setWifi(enabled: Boolean): String = "FAILED: access denied"
+    override fun ensureBackgroundPrivileges(): String = "FAILED: access denied"
 }

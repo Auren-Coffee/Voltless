@@ -39,6 +39,7 @@ object Core {
         clip = ClipManager(app, prefs, bt, scope)
         // Clipboard syncs wait while a file transfer owns the radios, so the two never compete for Bluetooth/Wi-Fi.
         clip.transferBusy = { engine.busy.value }
+        com.voltless.companion.bluetooth.ControlChannel.transferActive = { engine.busy.value }
         bt.onIncoming = { engine.handleIncoming(it) }
         wifi.onIncoming = { engine.handleIncoming(it) }
         ShizukuBridge.init(app)

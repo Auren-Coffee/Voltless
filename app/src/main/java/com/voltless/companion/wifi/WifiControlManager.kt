@@ -1,10 +1,19 @@
 package com.voltless.companion.wifi
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.voltless.companion.bluetooth.ControlChannel
 import com.voltless.companion.bluetooth.WifiRemote
 import com.voltless.companion.core.Handshake
@@ -53,12 +62,16 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
     private var registration: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val resolveMutex = Mutex()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var apReceiver: BroadcastReceiver? = null
+    private var readvertiseJob: Job? = null
 
     private class Peer(val name: String, val id: String?, val host: InetAddress, val port: Int)
 
     // ------------------------------------------------------------------ listening
 
     fun startListening() {
+        watchNetworks()
         if (serverJob?.isActive == true) return
         serverJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
@@ -86,10 +99,63 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
     }
 
     fun stopListening() {
+        unwatchNetworks()
         serverJob?.cancel(); serverJob = null
         runCatching { server?.close() }
         unadvertise()
         listening.value = false
+    }
+
+    /**
+     * An NSD advertisement belongs to the addresses that existed when it was registered. Re-register when Wi-Fi
+     * changes or our own hotspot goes up or down, or the laptop keeps resolving a dead address.
+     */
+    @Synchronized
+    private fun watchNetworks() {
+        if (networkCallback == null) {
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = scheduleReadvertise()
+                override fun onLost(network: Network) = scheduleReadvertise()
+                override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = scheduleReadvertise()
+            }
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            runCatching {
+                ctx.getSystemService(ConnectivityManager::class.java)!!.registerNetworkCallback(request, callback)
+                networkCallback = callback
+            }.onFailure { Log.w("Voltless", "network watch unavailable: ${it.message}") }
+        }
+        if (apReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) = scheduleReadvertise()
+            }
+            runCatching {
+                ContextCompat.registerReceiver(
+                    ctx, receiver, IntentFilter("android.net.wifi.WIFI_AP_STATE_CHANGED"), ContextCompat.RECEIVER_EXPORTED,
+                )
+                apReceiver = receiver
+            }
+        }
+    }
+
+    @Synchronized
+    private fun unwatchNetworks() {
+        networkCallback?.let { c ->
+            runCatching { ctx.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(c) }
+        }
+        networkCallback = null
+        apReceiver?.let { runCatching { ctx.unregisterReceiver(it) } }
+        apReceiver = null
+        readvertiseJob?.cancel()
+        readvertiseJob = null
+    }
+
+    @Synchronized
+    private fun scheduleReadvertise() {
+        readvertiseJob?.cancel()
+        readvertiseJob = scope.launch(Dispatchers.IO) {
+            delay(1_500) // changes arrive in bursts
+            server?.let { if (!it.isClosed) advertise(it.localPort) }
+        }
     }
 
     /** One incoming TCP connection: verify identity with the handshake, then hand the channel to the engine. */
@@ -127,6 +193,7 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
         multicastLock = null
     }
 
+    @Synchronized
     private fun advertise(port: Int) {
         val mgr = nsd ?: return
         unadvertise()
@@ -141,7 +208,10 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
         }
         val l = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) {}
-            override fun onRegistrationFailed(i: NsdServiceInfo, code: Int) { Log.w("Voltless", "NSD register failed: $code") }
+            override fun onRegistrationFailed(i: NsdServiceInfo, code: Int) {
+                Log.w("Voltless", "NSD register failed: $code; retrying")
+                scope.launch { delay(5_000); scheduleReadvertise() }
+            }
             override fun onServiceUnregistered(i: NsdServiceInfo) {}
             override fun onUnregistrationFailed(i: NsdServiceInfo, code: Int) {}
         }
@@ -150,6 +220,7 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
             .onFailure { Log.w("Voltless", "NSD register error: ${it.message}") }
     }
 
+    @Synchronized
     private fun unadvertise() {
         val l = registration
         registration = null
@@ -187,6 +258,13 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
                 dial(host, p.port, expected, DIAL_TIMEOUT_MS)?.let { return it }
                 if (attempt < DIAL_ATTEMPTS - 1) delay(DIAL_RETRY_PAUSE_MS)
             }
+        }
+        // Discovery can fail on networks that filter multicast: give the last known address one patient try.
+        if (expected != null && candidates.isEmpty()) {
+            val ep = prefs.peerEndpoint.value
+            val host = ep?.substringBeforeLast(':', "")?.takeIf { it.isNotEmpty() }
+            val port = ep?.substringAfterLast(':', "")?.toIntOrNull()
+            if (host != null && port != null) dial(host, port, expected, DIAL_TIMEOUT_MS)?.let { return it }
         }
         throw IOException(if (candidates.isEmpty()) "laptop not found on Wi-Fi" else "could not connect to the laptop over Wi-Fi")
     }
