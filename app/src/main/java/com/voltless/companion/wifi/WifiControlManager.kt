@@ -161,7 +161,15 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
     /** One incoming TCP connection: verify identity with the handshake, then hand the channel to the engine. */
     private suspend fun serve(sock: Socket) {
         runCatching { sock.tcpNoDelay = true }
-        val ch = ControlChannel.forWifi(sock, WifiRemote("laptop", null), scope)
+        val ch = try {
+            withContext(Dispatchers.IO) {
+                ControlChannel.forWifi(sock, WifiRemote("laptop", null), scope, prefs.clipKey(), dialer = false)
+            }
+        } catch (e: IOException) {
+            Log.w("Voltless", "refused Wi-Fi connection: ${e.message}")
+            runCatching { sock.close() }
+            return
+        }
         try {
             val peer = Handshake.server(ch, prefs.deviceId, prefs.peerId.value)
             if (peer == null) { Log.w("Voltless", "rejected Wi-Fi peer: device id mismatch"); return }
@@ -275,7 +283,9 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
         return try {
             withContext(Dispatchers.IO) { sock.connect(InetSocketAddress(host, port), timeoutMs.toInt()) }
             runCatching { sock.tcpNoDelay = true }
-            val ch = ControlChannel.forWifi(sock, WifiRemote("laptop", expected), scope)
+            val ch = withContext(Dispatchers.IO) {
+                ControlChannel.forWifi(sock, WifiRemote("laptop", expected), scope, prefs.clipKey(), dialer = true)
+            }
             try {
                 val peer = Handshake.client(ch, prefs.deviceId, expected)
                 ch.remote = WifiRemote(peer.name, peer.id)

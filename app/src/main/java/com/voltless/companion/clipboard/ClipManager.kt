@@ -21,6 +21,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.voltless.companion.bluetooth.BtManager
 import com.voltless.companion.core.HistoryItem
+import com.voltless.companion.core.Net
 import com.voltless.companion.core.Prefs
 import com.voltless.companion.core.UserError
 import com.voltless.companion.core.ioCancellable
@@ -428,6 +429,17 @@ class ClipManager(
     private suspend fun flushPending(manual: Boolean): Unit = sendLock.withLock {
         val queued = pendingOut ?: return@withLock
         var link = liveLink()
+        // Wi-Fi first: the laptop dials us, so on a shared network give it time before touching Bluetooth.
+        val tooBig = queued.payload.data.size > com.voltless.companion.protocol.Wire.BT_DIRECT_MAX_BYTES
+        if ((link == null || (tooBig && !link.wifi)) && prefs.clipKey() != null &&
+            (Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null)
+        ) {
+            link = withTimeoutOrNull(WIFI_WAIT_MS) {
+                var found = liveLink()
+                while (found == null || !found.wifi) { delay(250); found = liveLink() }
+                found
+            } ?: liveLink()
+        }
         // Enforce 1 MiB rule: if no Wi-Fi clipboard link is active, do NOT push > 1 MiB payloads over Bluetooth.
         if ((link == null || !link.wifi) && queued.payload.data.size > com.voltless.companion.protocol.Wire.BT_DIRECT_MAX_BYTES) {
             if (link == null || !link.wifi) {
@@ -820,6 +832,8 @@ class ClipManager(
         const val TAG = "VoltlessClip"
         /** How long a freshly opened clipboard link may take to say Hello. */
         const val HELLO_TIMEOUT_MS = 10_000L
+        /** How long to wait for the laptop's Wi-Fi link before falling back to Bluetooth. */
+        const val WIFI_WAIT_MS = 15_000L
         /** Poll interval while a file transfer owns the radios and a clip is waiting. */
         const val TRANSFER_WAIT_MS = 3_000L
         /** Quiet time after the last clipboard-changed callback before the reader is started. */

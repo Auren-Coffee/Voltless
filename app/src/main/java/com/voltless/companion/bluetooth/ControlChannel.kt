@@ -18,6 +18,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import com.voltless.companion.clipboard.WifiClip
 import java.util.concurrent.ConcurrentHashMap
 
 /** The other end of a [ControlChannel], independent of transport. [id] is the Bluetooth address or the persistent device ID. */
@@ -67,10 +68,14 @@ class ControlChannel(
         fun forBluetooth(socket: BluetoothSocket, device: BluetoothDevice, scope: CoroutineScope) =
             ControlChannel(socket.inputStream, socket.outputStream, BluetoothRemote(device), { socket.close() }, scope)
 
-        fun forWifi(socket: Socket, remote: RemoteDevice, scope: CoroutineScope): ControlChannel {
+        /** Blocks for the encryption handshake, so call it on an IO thread. */
+        fun forWifi(socket: Socket, remote: RemoteDevice, scope: CoroutineScope, key: ByteArray?, dialer: Boolean): ControlChannel {
+            // Never send file keys or hotspot passwords in the clear: without a key, the caller uses Bluetooth.
+            if (key == null) throw IOException("no pairing key yet: connect once over Bluetooth")
             runCatching { socket.keepAlive = true }
             runCatching { socket.tcpNoDelay = true }
-            return ControlChannel(socket.getInputStream(), socket.getOutputStream(), remote, { socket.close() }, scope)
+            val streams = WifiClip.control(socket, key, dialer)
+            return ControlChannel(streams.input, streams.output, remote, { socket.close() }, scope)
         }
 
         private const val WRITE_TIMEOUT_MS = 15_000L

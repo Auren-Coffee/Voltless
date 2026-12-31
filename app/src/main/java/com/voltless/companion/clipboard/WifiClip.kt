@@ -50,6 +50,42 @@ object WifiClip {
         return Streams(PlainInput(reader), PlainOutput(writer))
     }
 
+    private val CONTROL_MAGIC = "VCT1".toByteArray()
+
+    /**
+     * Encrypts a Wi-Fi control connection with the pairing key; either side may be the dialer.
+     * Mirrors `secure_control` in src/wifi_clip.rs.
+     */
+    fun control(sock: Socket, pairKey: ByteArray, dialer: Boolean): Streams {
+        val oldTimeout = sock.soTimeout
+        sock.soTimeout = 4_000
+        val din = DataInputStream(sock.getInputStream())
+        val out = sock.getOutputStream()
+        val mine = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val theirs = ByteArray(16)
+        if (dialer) {
+            out.write(CONTROL_MAGIC + mine)
+            out.flush()
+            din.readFully(theirs)
+        } else {
+            val magic = ByteArray(4).also { din.readFully(it) }
+            if (!magic.contentEquals(CONTROL_MAGIC)) throw IOException("laptop is not using encryption; update it")
+            din.readFully(theirs)
+            out.write(mine)
+            out.flush()
+        }
+        sock.soTimeout = oldTimeout
+        val session = Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(pairKey, "HmacSHA256"))
+            update(CONTROL_MAGIC)
+            update(if (dialer) mine else theirs)
+            doFinal(if (dialer) theirs else mine)
+        }
+        val reader = FrameReader(sock.getInputStream(), FrameCipher(session), if (dialer) DIR_DOWNLOADER else DIR_UPLOADER)
+        val writer = FrameWriter(out, FrameCipher(session), if (dialer) DIR_UPLOADER else DIR_DOWNLOADER)
+        return Streams(PlainInput(reader), PlainOutput(writer))
+    }
+
     private class PlainInput(private val reader: FrameReader) : InputStream() {
         private var buf = ByteArray(0)
         private var pos = 0
