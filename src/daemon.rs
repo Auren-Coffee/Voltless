@@ -64,8 +64,9 @@ pub fn run() -> i32 {
 async fn run_async() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
     let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
-    // The controller treats a closed command channel as "UI gone": keep it open.
-    let _keep_open = cmd_tx;
+    // Files from `voltless --send` arrive here. Holding a sender also keeps the
+    // channel open (the controller treats a closed one as "UI gone").
+    crate::send::register(cmd_tx);
 
     let enabled = Arc::new(AtomicBool::new(crate::settings::load().clipboard_sync));
     let (clip_cmd_tx, clip_cmd_rx) = mpsc::unbounded_channel::<ClipCmd>();
@@ -91,9 +92,8 @@ async fn drain_ui(mut rx: mpsc::UnboundedReceiver<UiEvent>) {
             UiEvent::Progress(_) => {}
             UiEvent::TransferFinished { ok, message } => {
                 eprintln!("voltless: {message}");
-                if ok {
-                    notify("Voltless", &message).await;
-                }
+                let title = if ok { "Voltless" } else { "Voltless: transfer failed" };
+                notify(title, &message).await;
             }
         }
     }

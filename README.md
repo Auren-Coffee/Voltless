@@ -133,6 +133,7 @@ identity is verified the same way everywhere. On Bluetooth, both ends say `Hello
 
 - Share from any Android app (**Share → Voltless**) or use **Send file** in the app.
 - Drag a file onto the laptop window, or pick one with the file chooser.
+- From another program: `voltless --send FILE...`. The desktop entry declares it, so file managers such as Windowstyle offer Voltless in their Share menu.
 - Streaming transfer: files are never loaded into memory.
 - Cancel from either side; a failure on one side is reported with its reason on the other.
 - Received files go to `~/Downloads` on Linux (configurable) and `Downloads/Voltless` on
@@ -282,7 +283,7 @@ Version=1.0
 Type=Application
 Name=Voltless
 Comment=Send files between Android and Linux
-Exec="$APP" %U
+Exec="$APP" --send %F
 TryExec="$APP"
 Icon=$APP_NAME
 Terminal=false
@@ -335,7 +336,7 @@ Version=1.0
 Type=Application
 Name=Voltless
 Comment=Send files between Android and Linux
-Exec="$HOME/.local/bin/voltless" %U
+Exec="$HOME/.local/bin/voltless" --send %F
 TryExec="$HOME/.local/bin/voltless"
 Icon=voltless
 Terminal=false

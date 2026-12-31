@@ -358,6 +358,7 @@ pub async fn run_controller(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     AppCommand::SendFile(path) => {
+                        let _done = crate::send::Done;
                         if let Err(e) = ensure_link_any(
                             &mut bt,
                             &me,
@@ -682,6 +683,14 @@ where
             command = cmd_rx.recv() => match command {
                 Some(AppCommand::CancelTransfer) => {
                     let _ = cancel_tx.send(true);
+                    // Cancel the whole batch, not only the file in flight.
+                    pending.retain(|c| {
+                        let queued = matches!(c, AppCommand::SendFile(_));
+                        if queued {
+                            crate::send::finished();
+                        }
+                        !queued
+                    });
                 }
                 Some(command) => pending.push_back(command),
                 None => {

@@ -126,10 +126,15 @@ pub fn serve(me: Role) -> bool {
                         continue;
                     }
                 }
+                if let Some(args) = line.trim().strip_prefix("send ") {
+                    let _ = writeln!(stream, "{}", crate::send::accept(args));
+                    continue;
+                }
                 let asker = line.trim().strip_prefix("hello ").and_then(Role::from_word);
                 match (me, asker) {
                     (Role::Daemon, Some(Role::Gui))
-                        if !crate::prompt::PENDING.load(std::sync::atomic::Ordering::SeqCst) =>
+                        if !crate::prompt::PENDING.load(std::sync::atomic::Ordering::SeqCst)
+                            && !crate::send::busy() =>
                     {
                         // The GUI is starting: give way.
                         let _ = writeln!(stream, "bye");

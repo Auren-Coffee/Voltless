@@ -19,6 +19,7 @@ mod instance;
 mod keyring;
 mod prompt;
 mod protocol;
+mod send;
 mod settings;
 mod transfer;
 mod wifi;
@@ -511,6 +512,19 @@ fn main() -> glib::ExitCode {
         std::process::exit(prompt::run_window());
     }
 
+    // `--send FILE...` (see send.rs). Checked before the flags below so a file
+    // name is never taken for one. With no files (menu launch) open the window.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--send") {
+        let files: Vec<_> = std::env::args_os().skip(2).collect();
+        if !files.is_empty() {
+            return if send::run(&files) == 0 {
+                glib::ExitCode::SUCCESS
+            } else {
+                glib::ExitCode::FAILURE
+            };
+        }
+    }
+
     // `--background` (or `--hidden`/`--daemon`): the backend only, with no GTK
     // at all (see daemon.rs). This is what autostart runs, and what the window
     // hands over to when it is closed.
@@ -534,7 +548,7 @@ fn main() -> glib::ExitCode {
         // The daemon only refuses to leave while its Accept / Decline question
         // is open: answer that first, then open the app again.
         instance::Claim::Running(instance::Role::Daemon) => {
-            eprintln!("voltless: answer the incoming file question first");
+            eprintln!("voltless: finish the queued transfer or answer the file question first");
             return glib::ExitCode::SUCCESS;
         }
         instance::Claim::Running(_) => {}
@@ -812,6 +826,8 @@ fn apply_status_badge(badge: &GtkBox, icon: &Image, status: &str) {
 fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+
+    send::register(cmd_tx.clone());
 
     // The async backend (Bluetooth/Wi-Fi/transfer) runs on its own thread
     // with its own Tokio runtime, so it never blocks GTK's single-threaded
@@ -1164,6 +1180,7 @@ fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
         let busy = || {
             bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
                 || prompt::PENDING.load(std::sync::atomic::Ordering::Relaxed)
+                || send::busy()
         };
         if busy() {
             w.set_visible(false);
