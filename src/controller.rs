@@ -123,7 +123,9 @@ pub async fn run_controller(
     let mut bt = match BtControl::new().await {
         Ok(bt) => Some(bt),
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!("Bluetooth unavailable, using Wi-Fi only: {e}")));
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "Bluetooth unavailable, using Wi-Fi only: {e}"
+            )));
             None
         }
     };
@@ -749,9 +751,19 @@ async fn ensure_link_any(
         // A Bluetooth link is only a stand-in: move to Wi-Fi if it now works.
         if current.transport == Transport::Bluetooth && crate::wifi_clip::load_key().is_some() {
             if let Ok(Some((ch, peer, endpoint))) = try_wifi(me, *device_id).await {
-                record_peer(&peer, "wifi", Some(&endpoint.to_string()), device_id, device_addr).await;
+                record_peer(
+                    &peer,
+                    "wifi",
+                    Some(&endpoint.to_string()),
+                    device_id,
+                    device_addr,
+                )
+                .await;
                 *link = Some(ch);
-                let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Wi-Fi: {}", peer.name)));
+                let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
+                    "Connected over Wi-Fi: {}",
+                    peer.name
+                )));
             }
         }
         return Ok(());

@@ -1472,7 +1472,13 @@ async fn run_wifi_link(
         }
     }
     reader.abort();
-    let _ = ctx.hub_tx.send(HubMsg::LinkDown { id, unsent: unsent.map(|(_, p)| p) });
-    if authed { WifiOutcome::Closed } else { WifiOutcome::Rejected }
+    let _ = ctx.hub_tx.send(HubMsg::LinkDown {
+        id,
+        unsent: unsent.map(|(_, p)| p),
+    });
+    if authed {
+        WifiOutcome::Closed
+    } else {
+        WifiOutcome::Rejected
+    }
 }
-

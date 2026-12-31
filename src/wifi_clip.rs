@@ -230,7 +230,9 @@ pub async fn secure_control(
             let mut magic = [0u8; 4];
             sock.read_exact(&mut magic).await?;
             if &magic != CONTROL_MAGIC {
-                return Err(anyhow!("peer is not using the encrypted control channel (update it)"));
+                return Err(anyhow!(
+                    "peer is not using the encrypted control channel (update it)"
+                ));
             }
             sock.read_exact(&mut theirs).await?;
             sock.write_all(&mine).await?;
@@ -240,7 +242,11 @@ pub async fn secure_control(
     .await
     .map_err(|_| anyhow!("encrypted handshake timed out"))??;
 
-    let (client, server) = if dialer { (mine, theirs) } else { (theirs, mine) };
+    let (client, server) = if dialer {
+        (mine, theirs)
+    } else {
+        (theirs, mine)
+    };
     // The magic is part of the input, so control and clipboard keys differ.
     let mut input = CONTROL_MAGIC.to_vec();
     input.extend_from_slice(&client);
