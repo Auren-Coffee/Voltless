@@ -15,7 +15,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
@@ -68,16 +68,18 @@ pub struct FrameReader {
     rd: OwnedReadHalf,
     cipher: ChaCha20Poly1305,
     counter: u64,
+    direction: u8,
     buf: Vec<u8>,
     pos: usize,
 }
 
 impl FrameReader {
-    fn new(rd: OwnedReadHalf, session_key: &[u8; 32]) -> Self {
+    fn new(rd: OwnedReadHalf, session_key: &[u8; 32], direction: u8) -> Self {
         Self {
             rd,
             cipher: ChaCha20Poly1305::new(GenericArray::from_slice(session_key)),
             counter: 0,
+            direction,
             buf: Vec::new(),
             pos: 0,
         }
@@ -106,7 +108,7 @@ impl FrameReader {
                 }
                 let mut ct = vec![0u8; len];
                 self.rd.read_exact(&mut ct).await?;
-                let nonce = make_nonce(self.counter, DIR_DOWNLOADER);
+                let nonce = make_nonce(self.counter, self.direction);
                 self.counter += 1;
                 let pt = self
                     .cipher
@@ -134,20 +136,22 @@ pub struct FrameWriter {
     wr: OwnedWriteHalf,
     cipher: ChaCha20Poly1305,
     counter: u64,
+    direction: u8,
 }
 
 impl FrameWriter {
-    fn new(wr: OwnedWriteHalf, session_key: &[u8; 32]) -> Self {
+    fn new(wr: OwnedWriteHalf, session_key: &[u8; 32], direction: u8) -> Self {
         Self {
             wr,
             cipher: ChaCha20Poly1305::new(GenericArray::from_slice(session_key)),
             counter: 0,
+            direction,
         }
     }
 
     pub async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(CHUNK) {
-            let nonce = make_nonce(self.counter, DIR_UPLOADER);
+            let nonce = make_nonce(self.counter, self.direction);
             self.counter += 1;
             let ct = self
                 .cipher
@@ -198,9 +202,94 @@ pub async fn connect(
 
     let (rd, wr) = sock.into_split();
     Ok((
-        FrameReader::new(rd, &session_key),
-        FrameWriter::new(wr, &session_key),
+        FrameReader::new(rd, &session_key, DIR_DOWNLOADER),
+        FrameWriter::new(wr, &session_key, DIR_UPLOADER),
     ))
+}
+
+const CONTROL_MAGIC: &[u8; 4] = b"VCT1";
+
+/// Encrypts a Wi-Fi *control* connection with the pairing key and returns a
+/// plaintext pipe for the JSON lines. Either side may be the dialer. A peer
+/// without the key can neither read the traffic nor produce a valid frame.
+/// Mirrors `WifiClip.control` on Android.
+pub async fn secure_control(
+    mut sock: TcpStream,
+    pair_key: &[u8; 32],
+    dialer: bool,
+) -> Result<DuplexStream> {
+    let mut mine = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut mine);
+    let mut theirs = [0u8; 16];
+    tokio::time::timeout(Duration::from_secs(4), async {
+        if dialer {
+            sock.write_all(CONTROL_MAGIC).await?;
+            sock.write_all(&mine).await?;
+            sock.read_exact(&mut theirs).await?;
+        } else {
+            let mut magic = [0u8; 4];
+            sock.read_exact(&mut magic).await?;
+            if &magic != CONTROL_MAGIC {
+                return Err(anyhow!("peer is not using the encrypted control channel (update it)"));
+            }
+            sock.read_exact(&mut theirs).await?;
+            sock.write_all(&mine).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow!("encrypted handshake timed out"))??;
+
+    let (client, server) = if dialer { (mine, theirs) } else { (theirs, mine) };
+    // The magic is part of the input, so control and clipboard keys differ.
+    let mut input = CONTROL_MAGIC.to_vec();
+    input.extend_from_slice(&client);
+    input.extend_from_slice(&server);
+    let key = hmac_sha256(pair_key, &input);
+    let (send_dir, recv_dir) = if dialer {
+        (DIR_UPLOADER, DIR_DOWNLOADER)
+    } else {
+        (DIR_DOWNLOADER, DIR_UPLOADER)
+    };
+
+    let (rd, wr) = sock.into_split();
+    let mut reader = FrameReader::new(rd, &key, recv_dir);
+    let mut writer = FrameWriter::new(wr, &key, send_dir);
+    let (app, pipe) = tokio::io::duplex(CHUNK);
+    let (mut from_app, mut to_app) = tokio::io::split(pipe);
+    tokio::spawn(async move {
+        let inbound = async {
+            // read_line strips the newline; put it back for the consumer.
+            while let Ok(Some(mut line)) = reader.read_line(1 << 20).await {
+                line.push('\n');
+                if to_app.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let outbound = async {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                match from_app.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if writer.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        // Either direction ending closes the whole connection.
+        tokio::select! { _ = inbound => {}, _ = outbound => {} }
+    });
+    Ok(app)
+}
+
+pub fn forget_key() {
+    if let Some(path) = key_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn key_path() -> Option<PathBuf> {
@@ -232,4 +321,58 @@ pub fn load_key() -> Option<[u8; 32]> {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&bytes);
     Some(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Runs dialer -> relay -> listener and records the bytes on the wire.
+    async fn exchange(key_a: [u8; 32], key_b: [u8; 32]) -> (Option<String>, Vec<u8>) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server_addr, relay_addr) = (server.local_addr().unwrap(), relay.local_addr().unwrap());
+        let wire = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = wire.clone();
+        tokio::spawn(async move {
+            let (a, _) = relay.accept().await.unwrap();
+            let b = TcpStream::connect(server_addr).await.unwrap();
+            let (mut ar, mut aw) = a.into_split();
+            let (mut br, mut bw) = b.into_split();
+            let forward = async {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = ar.read(&mut buf).await {
+                    seen.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if bw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { _ = forward => {}, _ = tokio::io::copy(&mut br, &mut aw) => {} }
+        });
+        let listener = tokio::spawn(async move {
+            let (s, _) = server.accept().await.unwrap();
+            let mut pipe = secure_control(s, &key_b, false).await.unwrap();
+            let mut got = [0u8; 12];
+            pipe.read_exact(&mut got).await.ok()?;
+            Some(String::from_utf8_lossy(&got).into_owned())
+        });
+        let sock = TcpStream::connect(relay_addr).await.unwrap();
+        let mut pipe = secure_control(sock, &key_a, true).await.unwrap();
+        pipe.write_all(b"secret-line\n").await.unwrap();
+        let got = listener.await.unwrap();
+        let bytes = wire.lock().unwrap().clone();
+        (got, bytes)
+    }
+
+    #[tokio::test]
+    async fn control_channel_is_encrypted_and_needs_the_key() {
+        let (got, wire) = exchange([7; 32], [7; 32]).await;
+        assert_eq!(got.as_deref(), Some("secret-line\n"));
+        assert!(!wire.windows(6).any(|w| w == b"secret"));
+
+        let (got, _) = exchange([7; 32], [8; 32]).await;
+        assert_eq!(got, None);
+    }
 }

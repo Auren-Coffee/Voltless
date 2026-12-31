@@ -119,11 +119,12 @@ pub async fn run_controller(
     mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 ) {
+    // Optional: everything over Wi-Fi keeps working without Bluetooth.
     let mut bt = match BtControl::new().await {
-        Ok(bt) => bt,
+        Ok(bt) => Some(bt),
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!("Bluetooth init failed: {e}")));
-            return;
+            let _ = ui_tx.send(UiEvent::Status(format!("Bluetooth unavailable, using Wi-Fi only: {e}")));
+            None
         }
     };
 
@@ -174,10 +175,12 @@ pub async fn run_controller(
     // handshake before. Updated whenever a handshake succeeds.
     let mut device_id: Option<Uuid> = identity::only_known_device().map(|k| k.device_id);
 
-    if device_addr.is_none() {
-        if let Some((addr, name)) = bootstrap_bt(&bt, &ui_tx).await {
-            device_addr = Some(addr);
-            let _ = keyring::save_device(&addr.to_string(), &name).await;
+    if device_addr.is_none() && device_id.is_none() {
+        if let Some(b) = &bt {
+            if let Some((addr, name)) = bootstrap_bt(b, &ui_tx).await {
+                device_addr = Some(addr);
+                let _ = keyring::save_device(&addr.to_string(), &name).await;
+            }
         }
     }
 
@@ -421,7 +424,10 @@ pub async fn run_controller(
                     }
                     AppCommand::EnableRadios => {
                         let wifi_res = wifi::enable_radio().await;
-                        let bt_res = bt.ensure_powered().await;
+                        let bt_res = match &bt {
+                            Some(b) => b.ensure_powered().await,
+                            None => Err(anyhow!("no adapter")),
+                        };
                         let _ = ui_tx.send(UiEvent::Status(format!(
                             "Wi-Fi: {}; Bluetooth: {}",
                             wifi_res.map(|_| "on".to_string()).unwrap_or_else(|e| format!("failed ({e})")),
@@ -472,6 +478,7 @@ pub async fn run_controller(
                         let _ = settings::save(&cfg);
                         let _ = keyring::forget_device().await;
                         let _ = identity::forget_all();
+                        crate::wifi_clip::forget_key();
                         device_addr = None;
                         device_id = None;
                         link = None;
@@ -485,7 +492,12 @@ pub async fn run_controller(
             // and has no existing channel (or thinks the old one is dead).
             // The newest connection from the registered phone wins; the old
             // one is dropped.
-            incoming = bt.accept_incoming() => {
+            incoming = async {
+                match bt.as_mut() {
+                    Some(b) => b.accept_incoming().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match incoming {
                     Ok(stream) => {
                         // BlueZ only hands us connections from *paired* devices
@@ -532,7 +544,14 @@ pub async fn run_controller(
             } => {
                 match incoming {
                     Ok((stream, peer_addr)) => {
-                        let mut ch = ControlChannel::from_wifi(stream);
+                        let secured = secure_wifi(stream, false).await;
+                        let mut ch = match secured {
+                            Ok(ch) => ch,
+                            Err(e) => {
+                                let _ = ui_tx.send(UiEvent::Status(format!("Refused a Wi-Fi connection: {e}")));
+                                continue;
+                            }
+                        };
                         match server_handshake(&mut ch, &me, device_id).await {
                             Ok(Some(peer)) => {
                                 let endpoint = SocketAddr::new(peer_addr.ip(), wifi_control::CONTROL_PORT).to_string();
@@ -719,28 +738,31 @@ async fn bootstrap_bt(
 /// is found. Priority 2 is Bluetooth. Either way the same `Hello`/`HelloAck`
 /// handshake runs, and the result is persisted via `identity::remember`.
 async fn ensure_link_any(
-    bt: &mut BtControl,
+    bt: &mut Option<BtControl>,
     me: &SelfIdentity,
     device_addr: &mut Option<Address>,
     device_id: &mut Option<Uuid>,
     link: &mut Option<ControlChannel>,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
 ) -> Result<()> {
-    if link.is_some() {
+    if let Some(current) = link.as_ref() {
+        // A Bluetooth link is only a stand-in: move to Wi-Fi if it now works.
+        if current.transport == Transport::Bluetooth && crate::wifi_clip::load_key().is_some() {
+            if let Ok(Some((ch, peer, endpoint))) = try_wifi(me, *device_id).await {
+                record_peer(&peer, "wifi", Some(&endpoint.to_string()), device_id, device_addr).await;
+                *link = Some(ch);
+                let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Wi-Fi: {}", peer.name)));
+            }
+        }
         return Ok(());
     }
 
-    // Make sure the radios are on: Wi-Fi is Priority 1 (and is needed to join
-    // the phone's hotspot later), Bluetooth is the way to wake the phone up.
+    // Wi-Fi is Priority 1. Bluetooth is not touched unless Wi-Fi fails.
     if !wifi::radio_enabled().await.unwrap_or(true) {
         let _ = ui_tx.send(UiEvent::Status("Turning Wi-Fi on...".into()));
         let _ = wifi::enable_radio().await;
         tokio::time::sleep(Duration::from_secs(2)).await; // let NetworkManager reconnect a known network
     }
-    if let Err(e) = bt.ensure_powered().await {
-        let _ = ui_tx.send(UiEvent::Status(format!("Could not turn Bluetooth on: {e}")));
-    }
-
     // Priority 1: Wi-Fi.
     let _ = ui_tx.send(UiEvent::Status("Looking for your phone on Wi-Fi...".into()));
     let wifi_note = match try_wifi(me, *device_id).await {
@@ -763,6 +785,13 @@ async fn ensure_link_any(
         Ok(None) => "phone not found on Wi-Fi".to_string(),
         Err(e) => format!("Wi-Fi failed: {e}"),
     };
+
+    let Some(bt) = bt.as_mut() else {
+        return Err(anyhow!("{wifi_note}, and Bluetooth is unavailable"));
+    };
+    if let Err(e) = bt.ensure_powered().await {
+        let _ = ui_tx.send(UiEvent::Status(format!("Could not turn Bluetooth on: {e}")));
+    }
 
     // Priority 2: Bluetooth. The address comes from the keyring registration
     // or, for a device first learned over Wi-Fi, from its Hello `bt_address`.
@@ -1011,6 +1040,16 @@ async fn try_wifi(
     }
 }
 
+/// Wi-Fi control traffic carries file keys and hotspot passwords, so it is
+/// never sent in the clear. Without a pairing key (not yet received over
+/// Bluetooth) Wi-Fi control is refused and Bluetooth is used instead.
+async fn secure_wifi(stream: TcpStream, dialer: bool) -> Result<ControlChannel> {
+    let key = crate::wifi_clip::load_key()
+        .ok_or_else(|| anyhow!("no pairing key yet: connect once over Bluetooth"))?;
+    let pipe = crate::wifi_clip::secure_control(stream, &key, dialer).await?;
+    Ok(ControlChannel::from_wifi(pipe))
+}
+
 /// TCP connect + client handshake against one endpoint, bounded by `timeout`.
 async fn wifi_dial(
     ep: SocketAddr,
@@ -1020,7 +1059,7 @@ async fn wifi_dial(
 ) -> Result<(ControlChannel, PeerIdentity, SocketAddr)> {
     tokio::time::timeout(timeout, async {
         let stream = wifi_control::connect(ep).await?;
-        let mut ch = ControlChannel::from_wifi(stream);
+        let mut ch = secure_wifi(stream, true).await?;
         let peer = client_handshake(&mut ch, me, expected).await?;
         Ok::<_, anyhow::Error>((ch, peer, ep))
     })
@@ -1187,7 +1226,7 @@ impl ControlChannel {
         }
     }
 
-    fn from_wifi(stream: TcpStream) -> Self {
+    fn from_wifi(stream: tokio::io::DuplexStream) -> Self {
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
             transport: Transport::Wifi,

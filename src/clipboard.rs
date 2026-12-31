@@ -393,18 +393,16 @@ pub async fn run(
     my_id: Uuid,
     sync_enabled: Arc<AtomicBool>,
 ) {
-    let (session, adapter, mut profile_handle) = match setup().await {
-        Ok(v) => v,
+    // Bluetooth is optional: without it the hub still serves the Wi-Fi link.
+    let (_session, adapter, mut profile_handle) = match setup().await {
+        Ok((s, a, p)) => (Some(s), Some(a), Some(p)),
         Err(e) => {
-            let msg = format!("Clipboard sync unavailable: {e:#}");
-            let _ = evt_tx.send(ClipEvent::Error(msg.clone()));
-            while let Some(ClipCmd::Send { .. }) = cmd_rx.recv().await {
-                let _ = evt_tx.send(ClipEvent::Error(msg.clone()));
-            }
-            return;
+            let _ = evt_tx.send(ClipEvent::Info(format!(
+                "Clipboard: Bluetooth unavailable, using Wi-Fi only ({e:#})"
+            )));
+            (None, None, None)
         }
     };
-    let _session = session; // keeps the D-Bus connection (and the profile) alive
 
     let (hub_tx, mut hub_rx) = mpsc::unbounded_channel::<HubMsg>();
     let ctx = LinkCtx {
@@ -425,6 +423,9 @@ pub async fn run(
     let mut wifi_port: u16 = crate::wifi_clip::DEFAULT_PORT;
     let mut wifi_active = false;
     let mut wifi_next_try = Instant::now();
+    // True from the start of a Wi-Fi attempt until it connects or fails.
+    // Bluetooth is not dialled meanwhile.
+    let mut wifi_connecting = false;
     let mut tick = tokio::time::interval(HUB_TICK);
 
     loop {
@@ -433,12 +434,6 @@ pub async fn run(
                 let Some(ClipCmd::Send { payload, manual }) = cmd else { break };
                 let payload = Arc::new(payload);
                 if deliver(&mut links, &payload) {
-                    continue;
-                }
-                if payload.data.len() as u64 > crate::protocol::BT_DIRECT_MAX_BYTES && !links.iter().any(|(_, _, w)| *w) {
-                    let _ = evt_tx.send(ClipEvent::Error(
-                        "Clipboard item > 1 MB requires Wi-Fi/hotspot link (skipped over Bluetooth to save battery).".into(),
-                    ));
                     continue;
                 }
                 if manual {
@@ -450,7 +445,9 @@ pub async fn run(
                 // kept (not dropped) while the phone is out of reach or a file
                 // transfer is running; the tick below dials when it can.
                 pending = Some((payload, Instant::now()));
-                try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
+                // Wi-Fi first: try it now, and only fall back if it fails.
+                wifi_next_try = Instant::now();
+                tick.reset_immediately();
             }
 
             msg = hub_rx.recv() => {
@@ -461,8 +458,13 @@ pub async fn run(
                         fail_count = 0;
                         backoff_until = None;
                         let _ = evt_tx.send(ClipEvent::Link(Some(name)));
-                        if let Some((p, _)) = pending.take() {
-                            deliver(&mut links, &p);
+                        if is_wifi {
+                            wifi_connecting = false;
+                        }
+                        if let Some((p, since)) = pending.take() {
+                            if !deliver(&mut links, &p) {
+                                pending = Some((p, since));
+                            }
                         }
                     }
                     HubMsg::LinkDown { id, unsent } => {
@@ -480,7 +482,7 @@ pub async fn run(
                                 last_retry_sha = Some(p.sha256.clone());
                                 if !deliver(&mut links, &p) {
                                     pending = Some((p, Instant::now()));
-                                    try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
+                                    wifi_next_try = Instant::now();
                                 }
                             }
                         }
@@ -518,14 +520,26 @@ pub async fn run(
                         wifi_port = port;
                         wifi_next_try = Instant::now();
                     }
-                    HubMsg::WifiLinkDone => {
+                    HubMsg::WifiLinkDone(outcome) => {
                         wifi_active = false;
-                        wifi_next_try = Instant::now() + Duration::from_secs(15);
+                        wifi_connecting = false;
+                        wifi_next_try = Instant::now() + Duration::from_secs(8);
+                        // Reached the phone but the key was not accepted (app
+                        // reinstalled?): fetch a fresh one over Bluetooth.
+                        let stale_key = outcome == WifiOutcome::Rejected;
+                        if links.is_empty() && (pending.is_some() || stale_key) {
+                            try_start_dial(adapter.as_ref(), &hub_tx, &mut dialing, backoff_until);
+                        }
                     }
                 }
             }
 
-            req = profile_handle.next() => {
+            req = async {
+                match profile_handle.as_mut() {
+                    Some(p) => p.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match req {
                     Some(req) => match req.accept() {
                         Ok(stream) => {
@@ -550,18 +564,25 @@ pub async fn run(
 
             _ = tick.tick() => {
                 if !wifi_active && Instant::now() >= wifi_next_try && !crate::bluetooth::radios_busy() {
-                    if let (Some(key), Some(host)) = (wifi_key, known_phone_ip()) {
+                    if let (Some(key), Some(phone)) = (wifi_key, crate::identity::only_known_device()) {
                         wifi_active = true;
+                        wifi_connecting = true;
                         let id = next_id;
                         next_id += 1;
                         let ctx_w = ctx.clone();
                         tokio::spawn(async move {
-                            run_wifi_link(host, wifi_port, key, id, ctx_w.clone()).await;
-                            let _ = ctx_w.hub_tx.send(HubMsg::WifiLinkDone);
+                            let outcome = run_wifi_link(phone, wifi_port, key, id, ctx_w.clone()).await;
+                            let _ = ctx_w.hub_tx.send(HubMsg::WifiLinkDone(outcome));
                         });
                     } else {
                         wifi_next_try = Instant::now() + Duration::from_secs(10);
                     }
+                }
+                // No pairing key yet: connect once over Bluetooth to get it.
+                if wifi_key.is_none() && links.is_empty() && fail_count < MAX_DIAL_FAILURES
+                    && crate::identity::only_known_device().is_some()
+                {
+                    try_start_dial(adapter.as_ref(), &hub_tx, &mut dialing, backoff_until);
                 }
                 if let Some((_, since)) = &pending {
                     let too_old = since.elapsed() > PENDING_MAX_AGE && !dialing;
@@ -573,8 +594,15 @@ pub async fn run(
                         let _ = evt_tx.send(ClipEvent::Error(
                             "Clipboard: the phone did not answer over Bluetooth. Is Voltless running on it?".into(),
                         ));
-                    } else if links.is_empty() {
-                        try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
+                    } else if links.is_empty() && !wifi_connecting {
+                        if pending.as_ref().is_some_and(|(p, _)| p.data.len() as u64 > crate::protocol::BT_DIRECT_MAX_BYTES) {
+                            pending = None;
+                            let _ = evt_tx.send(ClipEvent::Error(
+                                "Clipboard item over 1 MB needs a Wi-Fi link to the phone.".into(),
+                            ));
+                        } else if adapter.is_some() {
+                            try_start_dial(adapter.as_ref(), &hub_tx, &mut dialing, backoff_until);
+                        }
                     }
                 }
             }
@@ -586,11 +614,12 @@ pub async fn run(
 /// passed and no file transfer is using Bluetooth/Wi-Fi. Otherwise the clip
 /// simply stays queued and the hub tick tries again.
 fn try_start_dial(
-    adapter: &Adapter,
+    adapter: Option<&Adapter>,
     hub_tx: &mpsc::UnboundedSender<HubMsg>,
     dialing: &mut bool,
     backoff_until: Option<Instant>,
 ) {
+    let Some(adapter) = adapter else { return };
     if *dialing {
         return;
     }
@@ -648,7 +677,14 @@ enum HubMsg {
         key: [u8; 32],
         port: u16,
     },
-    WifiLinkDone,
+    WifiLinkDone(WifiOutcome),
+}
+
+#[derive(PartialEq, Eq)]
+enum WifiOutcome {
+    Unreachable,
+    Rejected,
+    Closed,
 }
 
 #[derive(Clone)]
@@ -1273,39 +1309,76 @@ mod tests {
     }
 }
 
-fn known_phone_ip() -> Option<String> {
-    let ep = crate::identity::only_known_device()?.last_endpoint?;
-    let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(&ep).trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
+type WifiConn = (crate::wifi_clip::FrameReader, crate::wifi_clip::FrameWriter);
+
+/// Last known address first, then mDNS (the router may have changed the IP).
+async fn reach_phone(
+    phone: &crate::identity::KnownDevice,
+    port: u16,
+    key: &[u8; 32],
+) -> Option<WifiConn> {
+    let last = phone
+        .last_endpoint
+        .as_deref()
+        .and_then(|e| e.parse::<std::net::SocketAddr>().ok());
+    if let Some(ep) = last {
+        if let Ok(c) = crate::wifi_clip::connect(&ep.ip().to_string(), port, key).await {
+            return Some(c);
+        }
     }
+    let peer = crate::discovery::find_device(phone.device_id, Duration::from_secs(3))
+        .await
+        .ok()??;
+    for ip in peer.addrs.iter().filter(|a| a.is_ipv4()) {
+        if let Ok(c) = crate::wifi_clip::connect(&ip.to_string(), port, key).await {
+            return Some(c);
+        }
+    }
+    None
 }
 
-async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx: LinkCtx) {
-    let Ok((mut rd, mut wr)) = crate::wifi_clip::connect(&host, port, &pair_key).await else {
-        return;
+async fn send_wifi(wr: &mut crate::wifi_clip::FrameWriter, msg: &ClipMsg) -> Result<()> {
+    wr.write_line(&serde_json::to_string(msg)?).await
+}
+
+async fn run_wifi_link(
+    phone: crate::identity::KnownDevice,
+    port: u16,
+    pair_key: [u8; 32],
+    id: u64,
+    ctx: LinkCtx,
+) -> WifiOutcome {
+    let Some((mut rd, mut wr)) = reach_phone(&phone, port, &pair_key).await else {
+        return WifiOutcome::Unreachable;
     };
     let hello = ClipMsg::ClipHello {
         device_id: ctx.my_id.to_string(),
         name: local_name(),
         version: PROTOCOL_VERSION,
     };
-    let Ok(line) = serde_json::to_string(&hello) else {
-        return;
-    };
-    if wr.write_line(&line).await.is_err() {
-        return;
+    if send_wifi(&mut wr, &hello).await.is_err() {
+        return WifiOutcome::Unreachable;
     }
+
+    // Reading has its own task: `read_line` must not be cancelled half way.
+    let (line_tx, mut line_rx) = mpsc::channel::<String>(8);
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(line)) = rd.read_line(MAX_LINE).await {
+            if line_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Arc<ClipPayload>>();
     let mut authed = false;
     let mut incoming: Option<Incoming> = None;
+    // Sent but not yet confirmed: handed back to the hub if the link dies.
+    let mut unsent: Option<(String, Arc<ClipPayload>)> = None;
     let mut keepalive = tokio::time::interval(crate::wifi_clip::KEEPALIVE_INTERVAL);
     keepalive.tick().await;
 
-    loop {
+    'link: loop {
         tokio::select! {
             _ = keepalive.tick() => {
                 if wr.write_line("").await.is_err() {
@@ -1315,37 +1388,29 @@ async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx
             maybe_out = out_rx.recv(), if authed => {
                 let Some(payload) = maybe_out else { break };
                 let clip_id = Uuid::new_v4().to_string();
-                let chunks = payload.data.chunks(CHUNK_BYTES).count() as u32;
+                unsent = Some((clip_id.clone(), payload.clone()));
                 let meta = ClipMsg::ClipMeta {
                     id: clip_id.clone(),
                     kind: payload.kind.wire().to_string(),
                     mime: payload.mime.clone(),
                     size: payload.data.len() as u64,
                     sha256: payload.sha256.clone(),
-                    chunks,
+                    chunks: payload.data.chunks(CHUNK_BYTES).count() as u32,
                     auto: payload.auto,
                 };
-                let Ok(ml) = serde_json::to_string(&meta) else { break };
-                if wr.write_line(&ml).await.is_err() { break; }
-                let mut ok_write = true;
+                if send_wifi(&mut wr, &meta).await.is_err() { break; }
                 for (seq, chunk) in payload.data.chunks(CHUNK_BYTES).enumerate() {
                     let msg = ClipMsg::ClipChunk {
                         id: clip_id.clone(),
                         seq: seq as u32,
                         data: b64_encode(chunk),
                     };
-                    if let Ok(cl) = serde_json::to_string(&msg) {
-                        if wr.write_line(&cl).await.is_err() { ok_write = false; break; }
-                    }
+                    if send_wifi(&mut wr, &msg).await.is_err() { break 'link; }
                 }
-                if !ok_write { break; }
-                let _ = ctx.evt_tx.send(ClipEvent::Info(format!("Sent {} over Wi-Fi", payload.describe())));
             }
-            res = rd.read_line(MAX_LINE) => {
-                let Ok(Some(raw)) = res else { break };
-                let trimmed = raw.trim();
-                if trimmed.is_empty() { continue; }
-                let Ok(msg) = serde_json::from_str::<ClipMsg>(trimmed) else { continue };
+            line = line_rx.recv() => {
+                let Some(raw) = line else { break };
+                let Ok(msg) = serde_json::from_str::<ClipMsg>(raw.trim()) else { continue };
                 match msg {
                     ClipMsg::ClipHello { name, .. } if !authed => {
                         authed = true;
@@ -1358,33 +1423,47 @@ async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx
                     }
                     ClipMsg::ClipMeta { id: cid, kind, mime, size, sha256, chunks, auto } if authed => {
                         incoming = None;
-                        if let Ok(k) = validate_meta(&kind, &mime, size, chunks, &sha256) {
-                            if !(auto && !ctx.sync_enabled.load(Ordering::Relaxed)) {
+                        // Always answer a refusal, or the phone drops the link waiting.
+                        let refusal = match validate_meta(&kind, &mime, size, chunks, &sha256) {
+                            Err(why) => Some((false, why)),
+                            Ok(_) if auto && !ctx.sync_enabled.load(Ordering::Relaxed) => {
+                                Some((true, "ignored, clipboard sync is off on the laptop".to_string()))
+                            }
+                            Ok(k) => {
                                 incoming = Some(Incoming {
-                                    id: cid, kind: k, mime, size: size as usize,
+                                    id: cid.clone(), kind: k, mime, size: size as usize,
                                     sha256: sha256.to_ascii_lowercase(), chunks, next_seq: 0,
                                     auto, buf: Vec::with_capacity(size as usize),
                                 });
+                                None
                             }
+                        };
+                        if let Some((ok, message)) = refusal {
+                            let ack = ClipMsg::ClipAck { id: cid, ok, message };
+                            if send_wifi(&mut wr, &ack).await.is_err() { break; }
                         }
                     }
                     ClipMsg::ClipChunk { id: cid, seq, data } if authed => {
-                        if let Some(inc) = incoming.as_mut() {
-                            if inc.id == cid && seq == inc.next_seq {
-                                if let Some(bytes) = b64_decode(&data) {
-                                    if inc.buf.len() + bytes.len() <= inc.size {
-                                        inc.buf.extend_from_slice(&bytes);
-                                        inc.next_seq += 1;
-                                        if inc.next_seq == inc.chunks {
-                                            let done = incoming.take().unwrap();
-                                            let ack = finish_incoming(done, &ctx);
-                                            if let Ok(al) = serde_json::to_string(&ack) {
-                                                let _ = wr.write_line(&al).await;
-                                            }
-                                        }
-                                    }
-                                }
+                        let Some(inc) = incoming.as_mut() else { continue };
+                        if inc.id != cid || seq != inc.next_seq { continue; }
+                        let Some(bytes) = b64_decode(&data) else { continue };
+                        if inc.buf.len() + bytes.len() > inc.size { continue; }
+                        inc.buf.extend_from_slice(&bytes);
+                        inc.next_seq += 1;
+                        if inc.next_seq == inc.chunks {
+                            if let Some(done) = incoming.take() {
+                                let ack = finish_incoming(done, &ctx);
+                                if send_wifi(&mut wr, &ack).await.is_err() { break; }
                             }
+                        }
+                    }
+                    ClipMsg::ClipAck { id: ack_id, ok, message } if authed => {
+                        if let Some((_, p)) = unsent.take_if(|(i, _)| *i == ack_id) {
+                            let _ = ctx.evt_tx.send(if ok {
+                                ClipEvent::Info(format!("Sent {} over Wi-Fi", p.describe()))
+                            } else {
+                                ClipEvent::Error(format!("Phone did not accept the clipboard: {message}"))
+                            });
                         }
                     }
                     _ => {}
@@ -1392,5 +1471,8 @@ async fn run_wifi_link(host: String, port: u16, pair_key: [u8; 32], id: u64, ctx
             }
         }
     }
-    let _ = ctx.hub_tx.send(HubMsg::LinkDown { id, unsent: None });
+    reader.abort();
+    let _ = ctx.hub_tx.send(HubMsg::LinkDown { id, unsent: unsent.map(|(_, p)| p) });
+    if authed { WifiOutcome::Closed } else { WifiOutcome::Rejected }
 }
+

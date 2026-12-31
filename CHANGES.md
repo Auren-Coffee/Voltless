@@ -1,3 +1,12 @@
+# Wi-Fi first, encrypted control channel
+
+**Update the laptop and the phone together.** Old and new builds cannot talk over Wi-Fi.
+
+- Clipboard: Wi-Fi is tried first; Bluetooth is dialled only if it fails. The laptop finds the phone by last address, then mDNS, and works without a Bluetooth adapter once paired.
+- Security: the Wi-Fi control channel (file keys, hotspot password) was plain TCP. It is now ChaCha20-Poly1305 encrypted with the pairing key. There is no plaintext fallback.
+- Pairing: the key is still handed over once, over paired Bluetooth. Until then, Wi-Fi control is refused.
+- Fixed: Wi-Fi clipboard reads could be cut off mid-frame; unconfirmed clips were lost; refused clips were never answered.
+
 # Voltless connection / clipboard fixes
 
 ## Accept / Decline on the laptop
