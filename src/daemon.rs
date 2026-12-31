@@ -92,7 +92,11 @@ async fn drain_ui(mut rx: mpsc::UnboundedReceiver<UiEvent>) {
             UiEvent::Progress(_) => {}
             UiEvent::TransferFinished { ok, message } => {
                 eprintln!("voltless: {message}");
-                let title = if ok { "Voltless" } else { "Voltless: transfer failed" };
+                let title = if ok {
+                    "Voltless"
+                } else {
+                    "Voltless: transfer failed"
+                };
                 notify(title, &message).await;
             }
         }
